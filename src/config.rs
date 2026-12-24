@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -10,6 +11,7 @@ pub struct ScanConfig {
     pub filter: FileFilter,
     pub keep: KeepPolicy,
     pub action: Action,
+    pub threads: Option<usize>,
 }
 
 impl ScanConfig {
@@ -19,6 +21,7 @@ impl ScanConfig {
             filter: FileFilter::default(),
             keep: KeepPolicy::default(),
             action: Action::default(),
+            threads: None,
         }
     }
 
@@ -35,6 +38,22 @@ impl ScanConfig {
     pub fn with_action(mut self, action: Action) -> Self {
         self.action = action;
         self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
+        self
+    }
+
+    /// Returns the number of worker threads to use for hashing stages.
+    pub fn effective_threads(&self) -> usize {
+        self.threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(NonZeroUsize::get)
+                    .unwrap_or(1)
+            })
+            .max(1)
     }
 }
 

@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use blake3::Hash;
 
 use crate::config::ScanConfig;
-use crate::error::DedupResult;
+use crate::error::{DedupError, DedupResult};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::{FileIdentity, FileInfo, walk::find_files};
-use crate::hash::fingerprint::{Fingerprint, fingerprint_file};
-use crate::hash::hash_file;
+use crate::hash::fingerprint::{FINGERPRINT_BUF_SIZE, Fingerprint, fingerprint_file_with_buf};
+use crate::hash::{HASH_BUF_SIZE, hash_file_with_buf};
 
 pub(crate) struct CandidateGroup {
     pub(crate) files: Vec<FileInfo>,
+    pub(crate) is_full_hash: bool,
 }
 
 /// A confirmed group of files with identical full-content hashes.
@@ -25,68 +28,217 @@ pub struct ScanReport {
     pub groups: Vec<DuplicateGroup>,
 }
 
-/// Executes the full read-only detection pipeline: discovery, fingerprinting,
-/// and full-content hashing.
+/// Executes the full read-only detection pipeline: discovery, size bucketing,
+/// fingerprinting, and full-content hashing.
 pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanReport> {
+    let threads = config.effective_threads();
+
     observer.on_event(ScanEvent::PhaseStarted(Phase::Discover));
     let files = find_files(&config.root_dir, &config.filter)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::Discover));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::Fingerprint));
-    let candidates = find_candidates(files)?;
+    let candidates = find_candidates(files, threads)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::Fingerprint));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::FullHash));
-    let groups = find_duplicates(candidates, observer)?;
+    let groups = find_duplicates(candidates, observer, threads)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
 
     Ok(ScanReport { groups })
 }
 
-pub(crate) fn find_candidates(files: Vec<FileInfo>) -> DedupResult<Vec<CandidateGroup>> {
+/// Stage 0: Deduplicates hard links by inode and discards files with a unique
+/// byte size in memory before performing any file I/O.
+pub(crate) fn filter_same_size_candidates(files: Vec<FileInfo>) -> Vec<FileInfo> {
     let mut seen_identities: HashSet<FileIdentity> = HashSet::with_capacity(files.len());
-    let mut fingerprints: HashMap<Fingerprint, Vec<FileInfo>> = HashMap::new();
+    let mut by_size: HashMap<u64, Vec<FileInfo>> = HashMap::new();
 
     for file in files {
         if !seen_identities.insert(file.identity) {
             continue;
         }
-        let fingerprint = fingerprint_file(&file)?;
+        by_size.entry(file.size).or_default().push(file);
+    }
+
+    by_size
+        .into_values()
+        .filter(|bucket| bucket.len() > 1)
+        .flatten()
+        .collect()
+}
+
+pub(crate) fn find_candidates(
+    files: Vec<FileInfo>,
+    threads: usize,
+) -> DedupResult<Vec<CandidateGroup>> {
+    let same_size_files = filter_same_size_candidates(files);
+    if same_size_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let fingerprinted = parallel_try_map(
+        same_size_files,
+        threads,
+        || vec![0u8; FINGERPRINT_BUF_SIZE],
+        |file, buf| {
+            let fingerprint = fingerprint_file_with_buf(&file, buf)?;
+            Ok((fingerprint, file))
+        },
+    )?;
+
+    let mut fingerprints: HashMap<Fingerprint, Vec<FileInfo>> = HashMap::new();
+    for (fingerprint, file) in fingerprinted {
         fingerprints.entry(fingerprint).or_default().push(file);
     }
 
     fingerprints.retain(|_, paths| paths.len() > 1);
     Ok(fingerprints
-        .into_values()
-        .map(|files| CandidateGroup { files })
+        .into_iter()
+        .map(|(fp, files)| CandidateGroup {
+            files,
+            is_full_hash: fp.is_full_hash(),
+        })
         .collect())
 }
 
 pub(crate) fn find_duplicates(
     candidates: Vec<CandidateGroup>,
     observer: &dyn Observer,
+    threads: usize,
 ) -> DedupResult<Vec<DuplicateGroup>> {
-    let mut duplicates: HashMap<Hash, Vec<FileInfo>> = HashMap::new();
+    let mut confirmed = Vec::new();
+    let mut needs_full_hash = Vec::new();
 
     for candidate_group in candidates {
-        for file in candidate_group.files {
-            observer.on_event(ScanEvent::ProcessingFile(&file.path));
-            let hash = hash_file(&file.path)?;
-            duplicates.entry(hash).or_default().push(file);
+        if candidate_group.files.len() <= 1 {
+            continue;
+        }
+
+        // Files below the 192 KiB sampling threshold were already fully hashed
+        // during fingerprinting — skip the redundant second disk read.
+        if candidate_group.is_full_hash {
+            confirmed.push(DuplicateGroup {
+                files: candidate_group.files,
+            });
+        } else {
+            needs_full_hash.extend(candidate_group.files);
         }
     }
 
-    duplicates.retain(|_, paths| paths.len() > 1);
+    if needs_full_hash.is_empty() {
+        return Ok(confirmed);
+    }
 
-    Ok(duplicates
-        .into_values()
-        .map(|files| DuplicateGroup { files })
-        .collect())
+    let hashed = parallel_try_map(
+        needs_full_hash,
+        threads,
+        || vec![0u8; HASH_BUF_SIZE],
+        |file, buf| {
+            observer.on_event(ScanEvent::ProcessingFile(&file.path));
+            let hash = hash_file_with_buf(&file.path, buf)?;
+            Ok((hash, file))
+        },
+    )?;
+
+    let mut duplicates: HashMap<Hash, Vec<FileInfo>> = HashMap::new();
+    for (hash, file) in hashed {
+        duplicates.entry(hash).or_default().push(file);
+    }
+
+    duplicates.retain(|_, paths| paths.len() > 1);
+    confirmed.extend(
+        duplicates
+            .into_values()
+            .map(|files| DuplicateGroup { files }),
+    );
+
+    Ok(confirmed)
+}
+
+/// Maps `items` across up to `threads` scoped worker threads using a shared
+/// atomic work queue and one reusable byte scratch buffer per worker.
+fn parallel_try_map<T, U, Init, F>(
+    items: Vec<T>,
+    threads: usize,
+    init_buf: Init,
+    f: F,
+) -> DedupResult<Vec<U>>
+where
+    T: Send,
+    U: Send,
+    Init: Fn() -> Vec<u8> + Sync,
+    F: Fn(T, &mut [u8]) -> DedupResult<U> + Sync,
+{
+    let worker_count = threads.max(1).min(items.len());
+    if worker_count <= 1 {
+        let mut buf = init_buf();
+        return items.into_iter().map(|item| f(item, &mut buf)).collect();
+    }
+
+    let slots: Vec<Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|item| Mutex::new(Some(item)))
+        .collect();
+    let cursor = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Mutex<Vec<U>> = Mutex::new(Vec::with_capacity(slots.len()));
+    let first_error: Mutex<Option<DedupError>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut buf = init_buf();
+                let mut local_results = Vec::new();
+
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= slots.len() {
+                        break;
+                    }
+                    let item = slots[idx]
+                        .lock()
+                        .expect("slot lock poisoned")
+                        .take()
+                        .expect("slot claimed once");
+
+                    match f(item, &mut buf) {
+                        Ok(val) => local_results.push(val),
+                        Err(err) => {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut err_slot = first_error.lock().expect("error lock poisoned");
+                            if err_slot.is_none() {
+                                *err_slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if !local_results.is_empty() {
+                    results
+                        .lock()
+                        .expect("results lock poisoned")
+                        .extend(local_results);
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().expect("error lock poisoned") {
+        return Err(err);
+    }
+
+    Ok(results.into_inner().expect("results lock poisoned"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::error::DedupError;
@@ -114,13 +266,30 @@ mod tests {
     }
 
     // ====================================================================
+    // 0. Stage 0: filter_same_size_candidates
+    // ====================================================================
+
+    #[test]
+    fn unique_sized_files_are_discarded_without_opening_them() {
+        let dir = tempdir().unwrap();
+        let unique_a = write_file(dir.path(), "unique_a.bin", b"123");
+        let unique_b = write_file(dir.path(), "unique_b.bin", b"12345");
+        // Remove unique_b from disk: if Stage 0 truly skips unique-sized files,
+        // find_candidates will never attempt to open it and will succeed with 0 candidates.
+        std::fs::remove_file(&unique_b.path).unwrap();
+
+        let result = find_candidates(vec![unique_a, unique_b], 2).unwrap();
+        assert!(result.is_empty());
+    }
+
+    // ====================================================================
     // 1. find_candidates
     // ====================================================================
 
     #[test]
     fn empty_input_returns_empty_map() {
         let files: Vec<FileInfo> = vec![];
-        let result = find_candidates(files).unwrap();
+        let result = find_candidates(files, 1).unwrap();
         assert!(result.is_empty());
     }
 
@@ -132,7 +301,7 @@ mod tests {
             write_file(dir.path(), "b.bin", b"content B, different"),
             write_file(dir.path(), "c.bin", b"content C, also different"),
         ];
-        let result = find_candidates(files).unwrap();
+        let result = find_candidates(files, 2).unwrap();
         assert!(result.is_empty());
     }
 
@@ -148,10 +317,11 @@ mod tests {
             b.path.file_name().unwrap().to_os_string(),
         ];
 
-        let result = find_candidates(vec![a, b, c]).unwrap();
+        let result = find_candidates(vec![a, b, c], 2).unwrap();
 
         assert_eq!(result.len(), 1);
         let group = &result[0];
+        assert!(group.is_full_hash, "10 KiB files should be fully hashed");
         let mut names: Vec<_> = group
             .files
             .iter()
@@ -171,7 +341,7 @@ mod tests {
             .map(|i| write_file(dir.path(), &format!("dup_{i}.bin"), &content))
             .collect();
 
-        let result = find_candidates(files).unwrap();
+        let result = find_candidates(files, 4).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].files.len(), 5);
     }
@@ -188,7 +358,7 @@ mod tests {
             write_file(dir.path(), "b2.bin", &content2),
         ];
 
-        let result = find_candidates(files).unwrap();
+        let result = find_candidates(files, 2).unwrap();
         assert_eq!(result.len(), 2);
         for group in result {
             assert_eq!(group.files.len(), 2);
@@ -201,18 +371,18 @@ mod tests {
         let file = write_file(dir.path(), "only.bin", b"just one file");
         let files = vec![file.clone(), file];
 
-        let result = find_candidates(files).unwrap();
+        let result = find_candidates(files, 2).unwrap();
         assert!(result.is_empty());
     }
 
     #[test]
-    fn errors_gracefully_when_a_file_vanishes_before_fingerprinting() {
+    fn errors_gracefully_when_a_same_size_file_vanishes_before_fingerprinting() {
         let dir = tempdir().unwrap();
-        let good = write_file(dir.path(), "good.bin", b"fine");
-        let vanished = write_file(dir.path(), "vanished.bin", b"gone soon");
+        let good = write_file(dir.path(), "good.bin", b"same");
+        let vanished = write_file(dir.path(), "vanished.bin", b"size");
         std::fs::remove_file(&vanished.path).unwrap();
 
-        let result = find_candidates(vec![good, vanished]);
+        let result = find_candidates(vec![good, vanished], 2);
         assert!(matches!(result, Err(DedupError::Open { .. })));
     }
 
@@ -222,7 +392,7 @@ mod tests {
 
     #[test]
     fn empty_candidates_returns_empty_duplicates() {
-        let result = find_duplicates(Vec::new(), &NoopObserver).unwrap();
+        let result = find_duplicates(Vec::new(), &NoopObserver, 2).unwrap();
         assert!(result.is_empty());
     }
 
@@ -232,9 +402,10 @@ mod tests {
         let file_info = write_file(dir.path(), "solo.bin", b"only one");
         let candidates = vec![CandidateGroup {
             files: vec![file_info],
+            is_full_hash: false,
         }];
 
-        let result = find_duplicates(candidates, &NoopObserver).unwrap();
+        let result = find_duplicates(candidates, &NoopObserver, 2).unwrap();
         assert!(result.is_empty());
     }
 
@@ -244,11 +415,42 @@ mod tests {
         let content = pattern(0x66, 2048);
         let a = write_file(dir.path(), "a.bin", &content);
         let b = write_file(dir.path(), "b.bin", &content);
-        let candidates = vec![CandidateGroup { files: vec![a, b] }];
+        let candidates = vec![CandidateGroup {
+            files: vec![a, b],
+            is_full_hash: false,
+        }];
 
-        let result = find_duplicates(candidates, &NoopObserver).unwrap();
+        let result = find_duplicates(candidates, &NoopObserver, 2).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].files.len(), 2);
+    }
+
+    #[test]
+    fn small_candidate_groups_skip_redundant_full_hash_pass() {
+        let dir = tempdir().unwrap();
+        let content = pattern(0x33, 4096);
+        let a = write_file(dir.path(), "a.bin", &content);
+        let b = write_file(dir.path(), "b.bin", &content);
+
+        let candidates = find_candidates(vec![a, b], 2).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].is_full_hash);
+
+        let full_hash_calls = AtomicUsize::new(0);
+        let observer = |event: ScanEvent<'_>| {
+            if matches!(event, ScanEvent::ProcessingFile(_)) {
+                full_hash_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        let duplicates = find_duplicates(candidates, &observer, 2).unwrap();
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].files.len(), 2);
+        assert_eq!(
+            full_hash_calls.load(Ordering::Relaxed),
+            0,
+            "files < 192 KiB should skip full re-hashing"
+        );
     }
 
     #[test]
@@ -260,9 +462,10 @@ mod tests {
         let c = write_file(dir.path(), "c.bin", &content);
         let candidates = vec![CandidateGroup {
             files: vec![a, b, c],
+            is_full_hash: false,
         }];
 
-        let result = find_duplicates(candidates, &NoopObserver).unwrap();
+        let result = find_duplicates(candidates, &NoopObserver, 2).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].files.len(), 3);
     }
@@ -284,13 +487,15 @@ mod tests {
         let candidates = vec![
             CandidateGroup {
                 files: vec![a1, a2],
+                is_full_hash: false,
             },
             CandidateGroup {
                 files: vec![b1, b2],
+                is_full_hash: false,
             },
         ];
 
-        let result = find_duplicates(candidates, &NoopObserver).unwrap();
+        let result = find_duplicates(candidates, &NoopObserver, 4).unwrap();
         let normalized = normalize_groups(result.into_iter().map(|g| g.files).collect());
         assert_eq!(normalized, expected);
     }
@@ -309,9 +514,10 @@ mod tests {
 
         let candidates = vec![CandidateGroup {
             files: vec![path_a, path_b],
+            is_full_hash: false,
         }];
 
-        let result = find_duplicates(candidates, &NoopObserver).unwrap();
+        let result = find_duplicates(candidates, &NoopObserver, 2).unwrap();
         assert!(
             result.is_empty(),
             "false-positive candidates should be split apart, not reported as duplicates"
@@ -326,8 +532,11 @@ mod tests {
         let b = write_file(dir.path(), "b.bin", &content);
         std::fs::remove_file(&a.path).unwrap();
 
-        let candidates = vec![CandidateGroup { files: vec![a, b] }];
-        let result = find_duplicates(candidates, &NoopObserver);
+        let candidates = vec![CandidateGroup {
+            files: vec![a, b],
+            is_full_hash: false,
+        }];
+        let result = find_duplicates(candidates, &NoopObserver, 2);
         assert!(result.is_err());
     }
 
@@ -344,8 +553,9 @@ mod tests {
             write_file(dir.path(), "b.bin", &content),
         ];
 
-        let candidates = find_candidates(files).unwrap();
-        let duplicates = find_duplicates(candidates, &NoopObserver).unwrap();
+        let candidates = find_candidates(files, 2).unwrap();
+        assert!(!candidates[0].is_full_hash);
+        let duplicates = find_duplicates(candidates, &NoopObserver, 2).unwrap();
 
         assert_eq!(duplicates.len(), 1);
         assert_eq!(duplicates[0].files.len(), 2);
@@ -365,14 +575,15 @@ mod tests {
             write_file(dir.path(), "b.bin", &b),
         ];
 
-        let candidates = find_candidates(files).unwrap();
+        let candidates = find_candidates(files, 2).unwrap();
         assert_eq!(
             candidates.len(),
             1,
             "should still collide at the cheap fingerprint stage"
         );
+        assert!(!candidates[0].is_full_hash);
 
-        let duplicates = find_duplicates(candidates, &NoopObserver).unwrap();
+        let duplicates = find_duplicates(candidates, &NoopObserver, 2).unwrap();
         assert!(
             duplicates.is_empty(),
             "full-content hash should have told them apart"
@@ -419,8 +630,8 @@ mod tests {
             fake_b_file,
         ];
 
-        let candidates = find_candidates(files).unwrap();
-        let duplicates = find_duplicates(candidates, &NoopObserver).unwrap();
+        let candidates = find_candidates(files, 4).unwrap();
+        let duplicates = find_duplicates(candidates, &NoopObserver, 4).unwrap();
         let normalized = normalize_groups(duplicates.into_iter().map(|g| g.files).collect());
 
         assert_eq!(normalized, expected);

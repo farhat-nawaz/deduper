@@ -2,6 +2,7 @@ pub mod output;
 pub mod progress;
 pub mod prompt;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
@@ -48,6 +49,10 @@ pub struct Options {
     /// Files with size less than this will be ignored
     #[arg(long)]
     pub min_file_size: Option<FileSize>,
+
+    /// Number of worker threads for hashing (defaults to available CPU cores)
+    #[arg(short = 'j', long)]
+    pub threads: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -82,10 +87,16 @@ impl From<Options> for ScanConfig {
             Action::DryRun
         };
 
-        ScanConfig::new(options.root_dir)
+        let mut config = ScanConfig::new(options.root_dir)
             .with_filter(filter)
             .with_keep_policy(options.keep.into())
-            .with_action(action)
+            .with_action(action);
+
+        if let Some(threads) = options.threads {
+            config = config.with_threads(threads.get());
+        }
+
+        config
     }
 }
 
@@ -106,6 +117,7 @@ mod tests {
             exclude_dir: Some(vec!["target".to_string()]),
             max_file_size: Some("10mb".parse().unwrap()),
             min_file_size: Some("1kb".parse().unwrap()),
+            threads: Some(NonZeroUsize::new(4).unwrap()),
         };
 
         let config: ScanConfig = options.into();
@@ -113,6 +125,7 @@ mod tests {
         assert_eq!(config.root_dir, PathBuf::from("/wherever"));
         assert_eq!(config.action, Action::Delete);
         assert_eq!(config.keep, KeepPolicy::Oldest);
+        assert_eq!(config.threads, Some(4));
         assert!(config.filter.include_hidden_files);
         assert!(config.filter.include_empty_files);
         assert_eq!(config.filter.exclude_extensions, vec!["log"]);
@@ -134,12 +147,14 @@ mod tests {
             exclude_dir: None,
             max_file_size: None,
             min_file_size: None,
+            threads: None,
         };
 
         let config: ScanConfig = options.into();
 
         assert_eq!(config.action, Action::DryRun);
         assert_eq!(config.keep, KeepPolicy::Newest);
+        assert_eq!(config.threads, None);
         assert!(!config.filter.include_hidden_files);
         assert!(!config.filter.include_empty_files);
         assert!(config.filter.exclude_extensions.is_empty());
@@ -161,6 +176,7 @@ mod tests {
         assert!(options.exclude_dir.is_none());
         assert!(options.min_file_size.is_none());
         assert!(options.max_file_size.is_none());
+        assert!(options.threads.is_none());
     }
 
     #[test]
@@ -182,6 +198,8 @@ mod tests {
             "1KB",
             "--max-file-size",
             "50MB",
+            "-j",
+            "4",
         ])
         .unwrap();
 
@@ -195,6 +213,7 @@ mod tests {
         assert_eq!(options.exclude_dir.unwrap(), vec!["node_modules", "target"]);
         assert_eq!(options.min_file_size.unwrap().bytes(), 1024);
         assert_eq!(options.max_file_size.unwrap().bytes(), 50 * 1_048_576);
+        assert_eq!(options.threads.unwrap().get(), 4);
     }
 
     #[test]
@@ -202,5 +221,6 @@ mod tests {
         assert!(Options::try_parse_from(["dedup"]).is_err());
         assert!(Options::try_parse_from(["dedup", "/tmp", "--keep", "random"]).is_err());
         assert!(Options::try_parse_from(["dedup", "/tmp", "--min-file-size", "500"]).is_err());
+        assert!(Options::try_parse_from(["dedup", "/tmp", "--threads", "0"]).is_err());
     }
 }

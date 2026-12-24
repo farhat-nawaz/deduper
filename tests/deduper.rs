@@ -1,5 +1,5 @@
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use deduper::{
@@ -251,11 +251,11 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
     let b = write_file(dir.path(), "b.txt", b"duplicate payload");
     let unique = write_file(dir.path(), "unique.txt", b"unique payload");
 
-    let started_phases = RefCell::new(Vec::new());
-    let deleted_paths = RefCell::new(Vec::new());
+    let started_phases = Mutex::new(Vec::new());
+    let deleted_paths = Mutex::new(Vec::new());
     let observer = |event: ScanEvent<'_>| match event {
-        ScanEvent::PhaseStarted(phase) => started_phases.borrow_mut().push(phase),
-        ScanEvent::FileDeleted(path) => deleted_paths.borrow_mut().push(path.to_path_buf()),
+        ScanEvent::PhaseStarted(phase) => started_phases.lock().unwrap().push(phase),
+        ScanEvent::FileDeleted(path) => deleted_paths.lock().unwrap().push(path.to_path_buf()),
         ScanEvent::ProcessingFile(_)
         | ScanEvent::FileSkipped { .. }
         | ScanEvent::PhaseFinished(_) => {}
@@ -267,9 +267,9 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
     let report = execution.expect("delete action should return an ExecutionReport");
     assert_eq!(plan.groups.len(), 1);
     assert_eq!(report.deleted_count, 1);
-    assert_eq!(deleted_paths.borrow().len(), 1);
+    assert_eq!(deleted_paths.lock().unwrap().len(), 1);
     assert_eq!(
-        *started_phases.borrow(),
+        *started_phases.lock().unwrap(),
         vec![
             Phase::Discover,
             Phase::Fingerprint,
@@ -283,4 +283,48 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
         usize::from(a.path.exists()) + usize::from(b.path.exists()),
         1
     );
+}
+
+#[test]
+fn single_and_multi_threaded_scans_find_identical_duplicate_groups() {
+    let dir = tempdir().unwrap();
+
+    let small_payload = vec![0xAB; 4 * 1024];
+    let large_payload = vec![0xCD; 250 * 1024];
+
+    for i in 0..4 {
+        write_file(dir.path(), &format!("small_{i}.bin"), &small_payload);
+        write_file(dir.path(), &format!("large_{i}.bin"), &large_payload);
+        write_file(
+            dir.path(),
+            &format!("unique_{i}.bin"),
+            &vec![i as u8; 100 + i * 37],
+        );
+    }
+
+    let normalize = |mut groups: Vec<DuplicateGroup>| -> Vec<Vec<PathBuf>> {
+        let mut out: Vec<Vec<PathBuf>> = groups
+            .drain(..)
+            .map(|g| {
+                let mut paths: Vec<PathBuf> = g.files.into_iter().map(|f| f.path).collect();
+                paths.sort();
+                paths
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let single = Deduper::new(ScanConfig::new(dir.path()).with_threads(1))
+        .scan()
+        .unwrap();
+    let multi = Deduper::new(ScanConfig::new(dir.path()).with_threads(4))
+        .scan()
+        .unwrap();
+
+    let single_norm = normalize(single.groups);
+    let multi_norm = normalize(multi.groups);
+
+    assert_eq!(single_norm.len(), 2);
+    assert_eq!(single_norm, multi_norm);
 }

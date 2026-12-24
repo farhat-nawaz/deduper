@@ -16,19 +16,17 @@ pub struct FileInfo {
     pub identity: FileIdentity,
 }
 
-impl TryFrom<PathBuf> for FileInfo {
-    type Error = DedupError;
-
-    fn try_from(value: PathBuf) -> DedupResult<Self> {
-        let error = |source| DedupError::Metadata {
-            path: value.clone(),
+impl FileInfo {
+    /// Constructs a [`FileInfo`] from already-fetched filesystem metadata,
+    /// avoiding a redundant `stat` syscall.
+    pub fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> DedupResult<Self> {
+        let modified = metadata.modified().map_err(|source| DedupError::Metadata {
+            path: path.clone(),
             source,
-        };
-        let metadata = std::fs::metadata(&value).map_err(error)?;
-        let modified = metadata.modified().map_err(error)?;
+        })?;
 
         Ok(FileInfo {
-            path: value,
+            path,
             size: metadata.len(),
             modified,
             identity: FileIdentity {
@@ -36,6 +34,18 @@ impl TryFrom<PathBuf> for FileInfo {
                 ino: metadata.ino(),
             },
         })
+    }
+}
+
+impl TryFrom<PathBuf> for FileInfo {
+    type Error = DedupError;
+
+    fn try_from(value: PathBuf) -> DedupResult<Self> {
+        let metadata = std::fs::metadata(&value).map_err(|source| DedupError::Metadata {
+            path: value.clone(),
+            source,
+        })?;
+        Self::from_metadata(value, &metadata)
     }
 }
 
