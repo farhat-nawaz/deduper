@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::path::PathBuf;
 
 use crate::config::KeepPolicy;
@@ -72,8 +73,10 @@ pub struct ExecutionReport {
     pub reclaimed_bytes: u64,
 }
 
-/// Builds a [`DeletionPlan`] by selecting one keeper per duplicate group
-/// according to `policy` and scheduling the remaining files for deletion.
+/// Builds a deterministic [`DeletionPlan`] by selecting one keeper per
+/// duplicate group according to `policy` and scheduling the remaining files
+/// for deletion. Groups are ordered by reclaimable space descending, then by
+/// keeper path ascending.
 pub fn plan_deletion(duplicates: Vec<DuplicateGroup>, policy: KeepPolicy) -> DeletionPlan {
     let mut groups = Vec::with_capacity(duplicates.len());
 
@@ -81,12 +84,19 @@ pub fn plan_deletion(duplicates: Vec<DuplicateGroup>, policy: KeepPolicy) -> Del
         let keeper_idx = choose_keeper_index(&group.files, policy);
         let keeper = group.files.remove(keeper_idx);
         group.files.retain(|file| file.path != keeper.path);
+        group.files.sort_by(|a, b| a.path.cmp(&b.path));
 
         groups.push(DeletionGroup {
             keeper,
             to_delete: group.files,
         });
     }
+
+    groups.sort_by(|a, b| {
+        Reverse(a.reclaimable_size())
+            .cmp(&Reverse(b.reclaimable_size()))
+            .then_with(|| a.keeper.path.cmp(&b.keeper.path))
+    });
 
     DeletionPlan { groups }
 }
@@ -96,7 +106,7 @@ fn choose_keeper_index(files: &[FileInfo], policy: KeepPolicy) -> usize {
         KeepPolicy::Newest => files
             .iter()
             .enumerate()
-            .max_by_key(|(_, file)| (file.modified, &file.path))
+            .max_by_key(|(_, file)| (file.modified, Reverse(&file.path)))
             .map(|(idx, _)| idx)
             .expect("duplicate group must contain at least one file"),
         KeepPolicy::Oldest => files
@@ -139,6 +149,7 @@ pub fn execute_deletion_plan(
                 break;
             }
 
+            observer.on_event(ScanEvent::ProcessingFile(&file.path));
             match remove_verified_file(file) {
                 Ok(()) => {
                     observer.on_event(ScanEvent::FileDeleted(&file.path));

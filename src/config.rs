@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use crate::error::DedupError;
+use crate::error::{DedupError, DedupResult};
 
 /// Configuration for running a deduplication scan and planning removals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub struct ScanConfig {
     pub keep: KeepPolicy,
     pub action: Action,
     pub threads: Option<usize>,
+    pub strict: bool,
 }
 
 impl ScanConfig {
@@ -22,6 +23,7 @@ impl ScanConfig {
             keep: KeepPolicy::default(),
             action: Action::default(),
             threads: None,
+            strict: false,
         }
     }
 
@@ -43,6 +45,27 @@ impl ScanConfig {
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
         self
+    }
+
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Validates configuration invariants before running a scan.
+    pub fn validate(&self) -> DedupResult<()> {
+        if let (Some(min), Some(max)) = (self.filter.min_file_size, self.filter.max_file_size)
+            && min > max
+        {
+            return Err(DedupError::InvalidArgument {
+                message: format!(
+                    "min-file-size ({} B) cannot be greater than max-file-size ({} B)",
+                    min.bytes(),
+                    max.bytes()
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the number of worker threads to use for hashing stages.
@@ -85,6 +108,11 @@ pub enum Action {
 }
 
 /// A parsed file size threshold in bytes.
+///
+/// Supports both decimal SI units (`KB`, `MB`, `GB`, `TB` — powers of 1000)
+/// and binary IEC units (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB` — powers
+/// of 1024), optional decimal fractions (e.g. `1.5MB`), and optional
+/// whitespace between the number and unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileSize(u64);
 
@@ -104,21 +132,52 @@ impl FromStr for FileSize {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
         let error = || DedupError::InvalidArgument {
-            message: format!("Invalid file size: {}", s),
+            message: format!("Invalid file size: {s}"),
         };
-        let position = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(error)?;
 
-        let (number, unit) = s.split_at(position);
-        let number: u64 = number.parse().map_err(|_| error())?;
+        let position = s
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .ok_or_else(error)?;
 
-        let multiplier = match unit.to_ascii_lowercase().as_str() {
+        let (number_str, unit_str) = s.split_at(position);
+        let unit = unit_str.trim().to_ascii_lowercase();
+        if number_str.is_empty() || unit.is_empty() {
+            return Err(error());
+        }
+
+        let multiplier: u64 = match unit.as_str() {
             "b" => 1,
-            "kb" | "kib" => 1024,
-            "mb" | "mib" => 1_048_576,
-            "gb" | "gib" => 1_073_741_824,
+            // SI (decimal, powers of 1000)
+            "kb" => 1_000,
+            "mb" => 1_000_000,
+            "gb" => 1_000_000_000,
+            "tb" => 1_000_000_000_000,
+            // IEC (binary, powers of 1024)
+            "k" | "kib" => 1024,
+            "m" | "mib" => 1024_u64.pow(2),
+            "g" | "gib" => 1024_u64.pow(3),
+            "t" | "tib" => 1024_u64.pow(4),
             _ => return Err(error()),
         };
 
-        Ok(FileSize(number.checked_mul(multiplier).ok_or_else(error)?))
+        let bytes = if number_str.contains('.') {
+            if number_str.starts_with('.') || number_str.ends_with('.') {
+                return Err(error());
+            }
+            let number: f64 = number_str.parse().map_err(|_| error())?;
+            if !number.is_finite() || number < 0.0 {
+                return Err(error());
+            }
+            let scaled = (number * multiplier as f64).round();
+            if !scaled.is_finite() || scaled < 0.0 || scaled > u64::MAX as f64 {
+                return Err(error());
+            }
+            scaled as u64
+        } else {
+            let number: u64 = number_str.parse().map_err(|_| error())?;
+            number.checked_mul(multiplier).ok_or_else(error)?
+        };
+
+        Ok(FileSize(bytes))
     }
 }

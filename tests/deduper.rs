@@ -3,9 +3,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use deduper::{
-    Action, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter, FileIdentity,
-    FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, ScanConfig, ScanEvent, SkipReason,
-    execute_deletion_plan, plan_deletion,
+    Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter,
+    FileIdentity, FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, ScanConfig, ScanEvent,
+    SkipReason, execute_deletion_plan, plan_deletion,
 };
 use tempfile::tempdir;
 
@@ -35,15 +35,27 @@ fn fake_file(name: &str, size: u64, secs_since_epoch: u64, ino: u64) -> FileInfo
 fn parses_supported_file_size_units() {
     assert_eq!("0B".parse::<FileSize>().unwrap().bytes(), 0);
     assert_eq!("512b".parse::<FileSize>().unwrap().bytes(), 512);
-    assert_eq!("1KB".parse::<FileSize>().unwrap().bytes(), 1024);
-    assert_eq!("2KiB".parse::<FileSize>().unwrap().bytes(), 2048);
-    assert_eq!("1mb".parse::<FileSize>().unwrap().bytes(), 1_048_576);
-    assert_eq!("1MiB".parse::<FileSize>().unwrap().bytes(), 1_048_576);
+    // SI (decimal, base-1000)
+    assert_eq!("1KB".parse::<FileSize>().unwrap().bytes(), 1_000);
+    assert_eq!("1mb".parse::<FileSize>().unwrap().bytes(), 1_000_000);
+    assert_eq!("2GB".parse::<FileSize>().unwrap().bytes(), 2_000_000_000);
     assert_eq!(
-        "2GB".parse::<FileSize>().unwrap().bytes(),
-        2 * 1_073_741_824
+        "1TB".parse::<FileSize>().unwrap().bytes(),
+        1_000_000_000_000
     );
+    // IEC (binary, base-1024) & single-letter shorthands
+    assert_eq!("1K".parse::<FileSize>().unwrap().bytes(), 1024);
+    assert_eq!("2KiB".parse::<FileSize>().unwrap().bytes(), 2048);
+    assert_eq!("1M".parse::<FileSize>().unwrap().bytes(), 1_048_576);
+    assert_eq!("1MiB".parse::<FileSize>().unwrap().bytes(), 1_048_576);
+    assert_eq!("1G".parse::<FileSize>().unwrap().bytes(), 1_073_741_824);
     assert_eq!("1gib".parse::<FileSize>().unwrap().bytes(), 1_073_741_824);
+    assert_eq!("1TiB".parse::<FileSize>().unwrap().bytes(), 1024_u64.pow(4));
+    assert_eq!("1T".parse::<FileSize>().unwrap().bytes(), 1024_u64.pow(4));
+    // Decimals and optional whitespace
+    assert_eq!("1.5MB".parse::<FileSize>().unwrap().bytes(), 1_500_000);
+    assert_eq!("0.5 KiB".parse::<FileSize>().unwrap().bytes(), 512);
+    assert_eq!(" 10 MB ".parse::<FileSize>().unwrap().bytes(), 10_000_000);
 }
 
 #[test]
@@ -53,7 +65,23 @@ fn rejects_invalid_file_sizes() {
     assert!("MB".parse::<FileSize>().is_err());
     assert!("-10MB".parse::<FileSize>().is_err());
     assert!("10XB".parse::<FileSize>().is_err());
+    assert!(".5MB".parse::<FileSize>().is_err());
+    assert!("1.MB".parse::<FileSize>().is_err());
+    assert!("1.2.3MB".parse::<FileSize>().is_err());
     assert!("99999999999999999999GB".parse::<FileSize>().is_err());
+}
+
+#[test]
+fn min_greater_than_max_size_returns_invalid_argument() {
+    let dir = tempdir().unwrap();
+    let config = ScanConfig::new(dir.path()).with_filter(FileFilter {
+        min_file_size: Some("10MB".parse().unwrap()),
+        max_file_size: Some("1MB".parse().unwrap()),
+        ..FileFilter::default()
+    });
+
+    let result = Deduper::new(config).scan();
+    assert!(matches!(result, Err(DedupError::InvalidArgument { .. })));
 }
 
 // ====================================================================
@@ -85,6 +113,53 @@ fn plan_deletion_keeps_newest_or_oldest_according_to_policy() {
     );
     assert_eq!(oldest_plan.groups[0].keeper.path, older.path);
     assert_eq!(oldest_plan.groups[0].to_delete[0].path, newer.path);
+}
+
+#[test]
+fn plan_deletion_tie_breaks_consistently_by_smallest_path() {
+    let z = fake_file("/tmp/z_file.bin", 100, 5_000, 1);
+    let a = fake_file("/tmp/a_file.bin", 100, 5_000, 2);
+
+    let newest = plan_deletion(
+        vec![DuplicateGroup {
+            files: vec![z.clone(), a.clone()],
+        }],
+        KeepPolicy::Newest,
+    );
+    let oldest = plan_deletion(
+        vec![DuplicateGroup {
+            files: vec![z, a.clone()],
+        }],
+        KeepPolicy::Oldest,
+    );
+
+    assert_eq!(newest.groups[0].keeper.path, a.path);
+    assert_eq!(oldest.groups[0].keeper.path, a.path);
+}
+
+#[test]
+fn plan_deletion_orders_groups_deterministically_by_reclaimable_size_desc() {
+    let small_a = fake_file("/tmp/a.bin", 50, 1_000, 1);
+    let small_b = fake_file("/tmp/b.bin", 50, 1_000, 2);
+    let big_a = fake_file("/tmp/c.bin", 500, 1_000, 3);
+    let big_b = fake_file("/tmp/d.bin", 500, 1_000, 4);
+
+    let plan = plan_deletion(
+        vec![
+            DuplicateGroup {
+                files: vec![small_a, small_b],
+            },
+            DuplicateGroup {
+                files: vec![big_a.clone(), big_b],
+            },
+        ],
+        KeepPolicy::Oldest,
+    );
+
+    assert_eq!(plan.groups.len(), 2);
+    assert_eq!(plan.groups[0].keeper.path, big_a.path);
+    assert_eq!(plan.groups[0].reclaimable_size(), 500);
+    assert_eq!(plan.groups[1].reclaimable_size(), 50);
 }
 
 #[test]
@@ -258,6 +333,7 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
         ScanEvent::FileDeleted(path) => deleted_paths.lock().unwrap().push(path.to_path_buf()),
         ScanEvent::ProcessingFile(_)
         | ScanEvent::FileSkipped { .. }
+        | ScanEvent::Warning(_)
         | ScanEvent::PhaseFinished(_) => {}
     };
 
@@ -327,4 +403,36 @@ fn single_and_multi_threaded_scans_find_identical_duplicate_groups() {
 
     assert_eq!(single_norm.len(), 2);
     assert_eq!(single_norm, multi_norm);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subdirectory_warns_by_default_and_errors_in_strict_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "good_a.txt", b"duplicate data");
+    write_file(dir.path(), "good_b.txt", b"duplicate data");
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    write_file(&locked, "secret.txt", b"hidden inside");
+
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&locked, perms).unwrap();
+
+    // Default (warn-and-continue) finds readable duplicates and records a warning.
+    let warned_report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+
+    // Strict mode aborts with WalkDir error.
+    let strict_result = Deduper::new(ScanConfig::new(dir.path()).with_strict(true)).scan();
+
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&locked, perms).unwrap();
+
+    assert_eq!(warned_report.groups.len(), 1);
+    assert_eq!(warned_report.warnings.len(), 1);
+    assert!(matches!(strict_result, Err(DedupError::WalkDir { .. })));
 }

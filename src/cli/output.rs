@@ -1,6 +1,6 @@
 use deduper::{DeletionPlan, ExecutionReport, SkipReason};
 
-pub fn render_plan(plan: &DeletionPlan) {
+pub fn render_plan(plan: &DeletionPlan, warning_count: usize) {
     println!();
     for group in &plan.groups {
         println!("Duplicate Group:");
@@ -27,6 +27,9 @@ pub fn render_plan(plan: &DeletionPlan) {
         "  Reclaimable Space: {}",
         format_size(plan.total_reclaimable_bytes())
     );
+    if warning_count > 0 {
+        println!("  Skipped (errors):  {warning_count}");
+    }
 }
 
 pub fn render_execution(report: &ExecutionReport) {
@@ -57,6 +60,10 @@ pub fn render_execution(report: &ExecutionReport) {
 pub fn format_size(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
 
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+
     let mut size = bytes as f64;
     let mut unit = 0;
 
@@ -65,7 +72,7 @@ pub fn format_size(bytes: u64) -> String {
         unit += 1;
     }
 
-    format!("{:.2} {}", size, UNITS[unit])
+    format!("{size:.2} {}", UNITS[unit])
 }
 
 #[cfg(test)]
@@ -74,8 +81,9 @@ mod tests {
 
     #[test]
     fn formats_sizes_across_binary_units() {
-        assert_eq!(format_size(0), "0.00 B");
-        assert_eq!(format_size(512), "512.00 B");
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1023), "1023 B");
         assert_eq!(format_size(1024), "1.00 KiB");
         assert_eq!(format_size(1536), "1.50 KiB");
         assert_eq!(format_size(1024 * 1024), "1.00 MiB");

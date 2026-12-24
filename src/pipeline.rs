@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use blake3::Hash;
 
 use crate::config::ScanConfig;
-use crate::error::{DedupError, DedupResult};
+use crate::error::{DedupError, DedupResult, ScanWarning};
 use crate::events::{Observer, Phase, ScanEvent};
-use crate::fs::{FileIdentity, FileInfo, walk::find_files};
+use crate::fs::{FileIdentity, FileInfo, walk::find_files_with_warnings};
 use crate::hash::fingerprint::{FINGERPRINT_BUF_SIZE, Fingerprint, fingerprint_file_with_buf};
 use crate::hash::{HASH_BUF_SIZE, hash_file_with_buf};
 
@@ -26,26 +27,38 @@ pub struct DuplicateGroup {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub groups: Vec<DuplicateGroup>,
+    pub warnings: Vec<ScanWarning>,
 }
 
 /// Executes the full read-only detection pipeline: discovery, size bucketing,
 /// fingerprinting, and full-content hashing.
 pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanReport> {
+    config.validate()?;
+
     let threads = config.effective_threads();
+    let mut warnings = Vec::new();
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::Discover));
-    let files = find_files(&config.root_dir, &config.filter)?;
+    let files = find_files_with_warnings(
+        &config.root_dir,
+        &config.filter,
+        config.strict,
+        observer,
+        &mut warnings,
+    )?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::Discover));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::Fingerprint));
-    let candidates = find_candidates(files, threads)?;
+    let candidates =
+        find_candidates_with_warnings(files, threads, config.strict, observer, &mut warnings)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::Fingerprint));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::FullHash));
-    let groups = find_duplicates(candidates, observer, threads)?;
+    let groups =
+        find_duplicates_with_warnings(candidates, observer, threads, config.strict, &mut warnings)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
 
-    Ok(ScanReport { groups })
+    Ok(ScanReport { groups, warnings })
 }
 
 /// Stage 0: Deduplicates hard links by inode and discards files with a unique
@@ -68,9 +81,27 @@ pub(crate) fn filter_same_size_candidates(files: Vec<FileInfo>) -> Vec<FileInfo>
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn find_candidates(
     files: Vec<FileInfo>,
     threads: usize,
+) -> DedupResult<Vec<CandidateGroup>> {
+    let mut warnings = Vec::new();
+    find_candidates_with_warnings(
+        files,
+        threads,
+        true,
+        &crate::events::NoopObserver,
+        &mut warnings,
+    )
+}
+
+pub(crate) fn find_candidates_with_warnings(
+    files: Vec<FileInfo>,
+    threads: usize,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
 ) -> DedupResult<Vec<CandidateGroup>> {
     let same_size_files = filter_same_size_candidates(files);
     if same_size_files.is_empty() {
@@ -80,8 +111,12 @@ pub(crate) fn find_candidates(
     let fingerprinted = parallel_try_map(
         same_size_files,
         threads,
+        strict,
+        observer,
+        warnings,
         || vec![0u8; FINGERPRINT_BUF_SIZE],
         |file, buf| {
+            observer.on_event(ScanEvent::ProcessingFile(&file.path));
             let fingerprint = fingerprint_file_with_buf(&file, buf)?;
             Ok((fingerprint, file))
         },
@@ -102,10 +137,22 @@ pub(crate) fn find_candidates(
         .collect())
 }
 
+#[cfg(test)]
 pub(crate) fn find_duplicates(
     candidates: Vec<CandidateGroup>,
     observer: &dyn Observer,
     threads: usize,
+) -> DedupResult<Vec<DuplicateGroup>> {
+    let mut warnings = Vec::new();
+    find_duplicates_with_warnings(candidates, observer, threads, true, &mut warnings)
+}
+
+pub(crate) fn find_duplicates_with_warnings(
+    candidates: Vec<CandidateGroup>,
+    observer: &dyn Observer,
+    threads: usize,
+    strict: bool,
+    warnings: &mut Vec<ScanWarning>,
 ) -> DedupResult<Vec<DuplicateGroup>> {
     let mut confirmed = Vec::new();
     let mut needs_full_hash = Vec::new();
@@ -126,41 +173,59 @@ pub(crate) fn find_duplicates(
         }
     }
 
-    if needs_full_hash.is_empty() {
-        return Ok(confirmed);
+    if !needs_full_hash.is_empty() {
+        let hashed = parallel_try_map(
+            needs_full_hash,
+            threads,
+            strict,
+            observer,
+            warnings,
+            || vec![0u8; HASH_BUF_SIZE],
+            |file, buf| {
+                observer.on_event(ScanEvent::ProcessingFile(&file.path));
+                let hash = hash_file_with_buf(&file.path, buf)?;
+                Ok((hash, file))
+            },
+        )?;
+
+        let mut duplicates: HashMap<Hash, Vec<FileInfo>> = HashMap::new();
+        for (hash, file) in hashed {
+            duplicates.entry(hash).or_default().push(file);
+        }
+
+        duplicates.retain(|_, paths| paths.len() > 1);
+        confirmed.extend(
+            duplicates
+                .into_values()
+                .map(|files| DuplicateGroup { files }),
+        );
     }
 
-    let hashed = parallel_try_map(
-        needs_full_hash,
-        threads,
-        || vec![0u8; HASH_BUF_SIZE],
-        |file, buf| {
-            observer.on_event(ScanEvent::ProcessingFile(&file.path));
-            let hash = hash_file_with_buf(&file.path, buf)?;
-            Ok((hash, file))
-        },
-    )?;
-
-    let mut duplicates: HashMap<Hash, Vec<FileInfo>> = HashMap::new();
-    for (hash, file) in hashed {
-        duplicates.entry(hash).or_default().push(file);
+    for group in &mut confirmed {
+        group.files.sort_by(|a, b| a.path.cmp(&b.path));
     }
-
-    duplicates.retain(|_, paths| paths.len() > 1);
-    confirmed.extend(
-        duplicates
-            .into_values()
-            .map(|files| DuplicateGroup { files }),
-    );
+    confirmed.sort_by(|a, b| {
+        let reclaim_a = (a.files.len().saturating_sub(1) as u64).saturating_mul(a.files[0].size);
+        let reclaim_b = (b.files.len().saturating_sub(1) as u64).saturating_mul(b.files[0].size);
+        Reverse(reclaim_a)
+            .cmp(&Reverse(reclaim_b))
+            .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+    });
 
     Ok(confirmed)
 }
 
 /// Maps `items` across up to `threads` scoped worker threads using a shared
 /// atomic work queue and one reusable byte scratch buffer per worker.
+///
+/// When `strict` is `false`, per-item errors are recorded as [`ScanWarning`]s
+/// and emitted via `observer` instead of aborting the batch.
 fn parallel_try_map<T, U, Init, F>(
     items: Vec<T>,
     threads: usize,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
     init_buf: Init,
     f: F,
 ) -> DedupResult<Vec<U>>
@@ -173,7 +238,19 @@ where
     let worker_count = threads.max(1).min(items.len());
     if worker_count <= 1 {
         let mut buf = init_buf();
-        return items.into_iter().map(|item| f(item, &mut buf)).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match f(item, &mut buf) {
+                Ok(val) => out.push(val),
+                Err(err) if strict => return Err(err),
+                Err(err) => {
+                    let warning = ScanWarning::from_error(&err);
+                    observer.on_event(ScanEvent::Warning(&warning));
+                    warnings.push(warning);
+                }
+            }
+        }
+        return Ok(out);
     }
 
     let slots: Vec<Mutex<Option<T>>> = items
@@ -183,6 +260,7 @@ where
     let cursor = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let results: Mutex<Vec<U>> = Mutex::new(Vec::with_capacity(slots.len()));
+    let collected_warnings: Mutex<Vec<ScanWarning>> = Mutex::new(Vec::new());
     let first_error: Mutex<Option<DedupError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
@@ -190,9 +268,10 @@ where
             scope.spawn(|| {
                 let mut buf = init_buf();
                 let mut local_results = Vec::new();
+                let mut local_warnings = Vec::new();
 
                 loop {
-                    if failed.load(Ordering::Relaxed) {
+                    if strict && failed.load(Ordering::Relaxed) {
                         break;
                     }
                     let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -207,13 +286,18 @@ where
 
                     match f(item, &mut buf) {
                         Ok(val) => local_results.push(val),
-                        Err(err) => {
+                        Err(err) if strict => {
                             failed.store(true, Ordering::Relaxed);
                             let mut err_slot = first_error.lock().expect("error lock poisoned");
                             if err_slot.is_none() {
                                 *err_slot = Some(err);
                             }
                             break;
+                        }
+                        Err(err) => {
+                            let warning = ScanWarning::from_error(&err);
+                            observer.on_event(ScanEvent::Warning(&warning));
+                            local_warnings.push(warning);
                         }
                     }
                 }
@@ -224,6 +308,12 @@ where
                         .expect("results lock poisoned")
                         .extend(local_results);
                 }
+                if !local_warnings.is_empty() {
+                    collected_warnings
+                        .lock()
+                        .expect("warnings lock poisoned")
+                        .extend(local_warnings);
+                }
             });
         }
     });
@@ -231,6 +321,12 @@ where
     if let Some(err) = first_error.into_inner().expect("error lock poisoned") {
         return Err(err);
     }
+
+    let mut worker_warnings = collected_warnings
+        .into_inner()
+        .expect("warnings lock poisoned");
+    worker_warnings.sort_by(|a, b| a.path.cmp(&b.path));
+    warnings.extend(worker_warnings);
 
     Ok(results.into_inner().expect("results lock poisoned"))
 }
@@ -274,8 +370,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let unique_a = write_file(dir.path(), "unique_a.bin", b"123");
         let unique_b = write_file(dir.path(), "unique_b.bin", b"12345");
-        // Remove unique_b from disk: if Stage 0 truly skips unique-sized files,
-        // find_candidates will never attempt to open it and will succeed with 0 candidates.
         std::fs::remove_file(&unique_b.path).unwrap();
 
         let result = find_candidates(vec![unique_a, unique_b], 2).unwrap();

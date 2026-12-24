@@ -9,7 +9,7 @@ use clap::{Parser, ValueEnum};
 use deduper::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
 
 #[derive(Parser, Debug)]
-#[command(name = "dedup", about = "Find and remove duplicate files")]
+#[command(name = "deduper", version, about = "Find and remove duplicate files")]
 pub struct Options {
     /// Root directory to scan
     pub root_dir: PathBuf,
@@ -53,6 +53,10 @@ pub struct Options {
     /// Number of worker threads for hashing (defaults to available CPU cores)
     #[arg(short = 'j', long)]
     pub threads: Option<NonZeroUsize>,
+
+    /// Abort immediately on the first non-fatal I/O or permission error
+    #[arg(long, alias = "fail-fast")]
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -90,7 +94,8 @@ impl From<Options> for ScanConfig {
         let mut config = ScanConfig::new(options.root_dir)
             .with_filter(filter)
             .with_keep_policy(options.keep.into())
-            .with_action(action);
+            .with_action(action)
+            .with_strict(options.strict);
 
         if let Some(threads) = options.threads {
             config = config.with_threads(threads.get());
@@ -115,9 +120,10 @@ mod tests {
             keep: KeepPolicyArg::Oldest,
             exclude_ext: Some(vec!["log".to_string()]),
             exclude_dir: Some(vec!["target".to_string()]),
-            max_file_size: Some("10mb".parse().unwrap()),
-            min_file_size: Some("1kb".parse().unwrap()),
+            max_file_size: Some("10MiB".parse().unwrap()),
+            min_file_size: Some("1KB".parse().unwrap()),
             threads: Some(NonZeroUsize::new(4).unwrap()),
+            strict: true,
         };
 
         let config: ScanConfig = options.into();
@@ -126,12 +132,13 @@ mod tests {
         assert_eq!(config.action, Action::Delete);
         assert_eq!(config.keep, KeepPolicy::Oldest);
         assert_eq!(config.threads, Some(4));
+        assert!(config.strict);
         assert!(config.filter.include_hidden_files);
         assert!(config.filter.include_empty_files);
         assert_eq!(config.filter.exclude_extensions, vec!["log"]);
         assert_eq!(config.filter.exclude_dirs, vec!["target"]);
         assert_eq!(config.filter.max_file_size.unwrap().bytes(), 10 * 1_048_576);
-        assert_eq!(config.filter.min_file_size.unwrap().bytes(), 1024);
+        assert_eq!(config.filter.min_file_size.unwrap().bytes(), 1_000);
     }
 
     #[test]
@@ -148,6 +155,7 @@ mod tests {
             max_file_size: None,
             min_file_size: None,
             threads: None,
+            strict: false,
         };
 
         let config: ScanConfig = options.into();
@@ -155,6 +163,7 @@ mod tests {
         assert_eq!(config.action, Action::DryRun);
         assert_eq!(config.keep, KeepPolicy::Newest);
         assert_eq!(config.threads, None);
+        assert!(!config.strict);
         assert!(!config.filter.include_hidden_files);
         assert!(!config.filter.include_empty_files);
         assert!(config.filter.exclude_extensions.is_empty());
@@ -165,12 +174,13 @@ mod tests {
 
     #[test]
     fn parses_minimal_required_cli_args() {
-        let options = Options::try_parse_from(["dedup", "/tmp/scan"]).unwrap();
+        let options = Options::try_parse_from(["deduper", "/tmp/scan"]).unwrap();
         assert_eq!(options.root_dir, PathBuf::from("/tmp/scan"));
         assert!(!options.delete);
         assert!(!options.yes);
         assert!(!options.include_hidden_files);
         assert!(!options.include_empty);
+        assert!(!options.strict);
         assert!(matches!(options.keep, KeepPolicyArg::Newest));
         assert!(options.exclude_ext.is_none());
         assert!(options.exclude_dir.is_none());
@@ -182,7 +192,7 @@ mod tests {
     #[test]
     fn parses_all_cli_flags_and_comma_delimited_lists() {
         let options = Options::try_parse_from([
-            "dedup",
+            "deduper",
             "/tmp/scan",
             "--delete",
             "-y",
@@ -191,15 +201,16 @@ mod tests {
             "--keep",
             "oldest",
             "--exclude-ext",
-            "mp4,iso,mov",
+            ".mp4,iso,mov",
             "--exclude-dir",
             "node_modules,target",
             "--min-file-size",
             "1KB",
             "--max-file-size",
-            "50MB",
+            "50MiB",
             "-j",
             "4",
+            "--fail-fast",
         ])
         .unwrap();
 
@@ -208,19 +219,20 @@ mod tests {
         assert!(options.yes);
         assert!(options.include_hidden_files);
         assert!(options.include_empty);
+        assert!(options.strict);
         assert!(matches!(options.keep, KeepPolicyArg::Oldest));
-        assert_eq!(options.exclude_ext.unwrap(), vec!["mp4", "iso", "mov"]);
+        assert_eq!(options.exclude_ext.unwrap(), vec![".mp4", "iso", "mov"]);
         assert_eq!(options.exclude_dir.unwrap(), vec!["node_modules", "target"]);
-        assert_eq!(options.min_file_size.unwrap().bytes(), 1024);
+        assert_eq!(options.min_file_size.unwrap().bytes(), 1_000);
         assert_eq!(options.max_file_size.unwrap().bytes(), 50 * 1_048_576);
         assert_eq!(options.threads.unwrap().get(), 4);
     }
 
     #[test]
     fn rejects_missing_root_dir_and_invalid_flag_values() {
-        assert!(Options::try_parse_from(["dedup"]).is_err());
-        assert!(Options::try_parse_from(["dedup", "/tmp", "--keep", "random"]).is_err());
-        assert!(Options::try_parse_from(["dedup", "/tmp", "--min-file-size", "500"]).is_err());
-        assert!(Options::try_parse_from(["dedup", "/tmp", "--threads", "0"]).is_err());
+        assert!(Options::try_parse_from(["deduper"]).is_err());
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--keep", "random"]).is_err());
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--min-file-size", "500"]).is_err());
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--threads", "0"]).is_err());
     }
 }

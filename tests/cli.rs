@@ -173,3 +173,41 @@ fn cli_exits_nonzero_on_nonexistent_root() {
 
     assert!(!output.status.success());
 }
+
+#[test]
+fn cli_version_flag_outputs_package_version() {
+    let output = deduper_bin().arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("deduper"));
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn cli_rejects_min_size_greater_than_max_size() {
+    let dir = tempdir().unwrap();
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--min-file-size", "10MB", "--max-file-size", "1MB"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+}
+
+#[test]
+fn cli_exclude_ext_accepts_leading_dot() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.log", b"dup log");
+    write_file(dir.path(), "b.log", b"dup log");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--exclude-ext", ".log"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Duplicate Groups:  0"));
+}

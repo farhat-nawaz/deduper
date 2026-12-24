@@ -1,16 +1,29 @@
 use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 use deduper::{Observer, Phase, ScanEvent};
 
-/// Terminal progress reporter writing live status updates to `stderr`.
+/// Terminal progress and warning reporter writing live updates to `stderr`.
 pub struct TerminalObserver {
-    enabled: bool,
+    is_tty: bool,
+    phase: Mutex<Option<Phase>>,
 }
 
 impl TerminalObserver {
     pub fn new() -> Self {
         Self {
-            enabled: std::io::stderr().is_terminal(),
+            is_tty: std::io::stderr().is_terminal(),
+            phase: Mutex::new(None),
+        }
+    }
+
+    fn phase_label(phase: Option<Phase>) -> &'static str {
+        match phase {
+            Some(Phase::Discover) => "Scanning",
+            Some(Phase::Fingerprint) => "Fingerprinting",
+            Some(Phase::FullHash) => "Hashing",
+            Some(Phase::Execute) => "Deleting",
+            None => "Processing",
         }
     }
 }
@@ -23,22 +36,39 @@ impl Default for TerminalObserver {
 
 impl Observer for TerminalObserver {
     fn on_event(&self, event: ScanEvent<'_>) {
-        if !self.enabled {
-            return;
-        }
-
-        let mut stderr = std::io::stderr().lock();
         match event {
+            ScanEvent::PhaseStarted(phase) => {
+                if let Ok(mut current) = self.phase.lock() {
+                    *current = Some(phase);
+                }
+            }
             ScanEvent::ProcessingFile(path) => {
-                let _ = write!(stderr, "\r\x1b[2KProcessing: {}", path.display());
+                if !self.is_tty {
+                    return;
+                }
+                let phase = self.phase.lock().ok().and_then(|guard| *guard);
+                let label = Self::phase_label(phase);
+                let mut stderr = std::io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[2K{label}: {}", path.display());
                 let _ = stderr.flush();
             }
-            ScanEvent::PhaseFinished(Phase::FullHash) => {
+            ScanEvent::Warning(warning) => {
+                let mut stderr = std::io::stderr().lock();
+                if self.is_tty {
+                    let _ = write!(stderr, "\r\x1b[2K");
+                }
+                let _ = writeln!(stderr, "warning: {warning}");
+                let _ = stderr.flush();
+            }
+            ScanEvent::PhaseFinished(Phase::FullHash | Phase::Execute) => {
+                if !self.is_tty {
+                    return;
+                }
+                let mut stderr = std::io::stderr().lock();
                 let _ = write!(stderr, "\r\x1b[2K");
                 let _ = stderr.flush();
             }
-            ScanEvent::PhaseStarted(_)
-            | ScanEvent::FileDeleted(_)
+            ScanEvent::FileDeleted(_)
             | ScanEvent::FileSkipped { .. }
             | ScanEvent::PhaseFinished(_) => {}
         }
