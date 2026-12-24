@@ -2,6 +2,13 @@
 name = "deduper"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "A fast, content-based file deduplication CLI and library written in Rust"
+license = "MIT"
+repository = "https://github.com/farhat-nawaz/deduper"
+readme = "README.md"
+keywords = ["dedup", "duplicate", "cli", "filesystem", "blake3"]
+categories = ["command-line-utilities", "filesystem"]
 
 [features]
 default = ["cli"]

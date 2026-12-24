@@ -31,7 +31,10 @@ impl DeletionPlan {
     }
 
     pub fn total_reclaimable_bytes(&self) -> u64 {
-        self.groups.iter().map(DeletionGroup::reclaimable_size).sum()
+        self.groups
+            .iter()
+            .map(DeletionGroup::reclaimable_size)
+            .sum()
     }
 }
 
