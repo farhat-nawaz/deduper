@@ -216,6 +216,9 @@ cargo test --no-default-features
 # include slow/ignored tests (multi-gigabyte files, timing-sensitive races)
 cargo test -- --ignored
 
+# run Criterion benchmarks
+cargo bench
+
 # lint and formatting checks (same as CI)
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
