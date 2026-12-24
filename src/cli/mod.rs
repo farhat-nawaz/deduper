@@ -1,0 +1,134 @@
+pub mod output;
+pub mod progress;
+
+use std::path::PathBuf;
+
+use clap::{Parser, ValueEnum};
+use deduper::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
+
+#[derive(Parser, Debug)]
+#[command(name = "dedup", about = "Find and remove duplicate files")]
+pub struct Options {
+    /// Root directory to scan
+    pub root_dir: PathBuf,
+
+    /// Whether to actually delete duplicates, or just dry-run
+    #[arg(long)]
+    pub delete: bool,
+
+    /// Whether to include hidden files
+    #[arg(long)]
+    pub include_hidden_files: bool,
+
+    /// Which file to keep from a duplicate group
+    #[arg(long, value_enum, default_value_t = KeepPolicyArg::Newest)]
+    pub keep: KeepPolicyArg,
+
+    /// Comma separated list of extensions to be ignored
+    #[arg(long, value_delimiter = ',')]
+    pub exclude_ext: Option<Vec<String>>,
+
+    /// Comma separated list of directories to be ignored
+    #[arg(long, value_delimiter = ',')]
+    pub exclude_dir: Option<Vec<String>>,
+
+    /// Files with size greater than this will be ignored
+    #[arg(long)]
+    pub max_file_size: Option<FileSize>,
+
+    /// Files with size less than this will be ignored
+    #[arg(long)]
+    pub min_file_size: Option<FileSize>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum KeepPolicyArg {
+    Newest,
+    Oldest,
+}
+
+impl From<KeepPolicyArg> for KeepPolicy {
+    fn from(value: KeepPolicyArg) -> Self {
+        match value {
+            KeepPolicyArg::Newest => KeepPolicy::Newest,
+            KeepPolicyArg::Oldest => KeepPolicy::Oldest,
+        }
+    }
+}
+
+impl From<Options> for ScanConfig {
+    fn from(options: Options) -> Self {
+        let filter = FileFilter {
+            exclude_extensions: options.exclude_ext.unwrap_or_default(),
+            exclude_dirs: options.exclude_dir.unwrap_or_default(),
+            include_hidden_files: options.include_hidden_files,
+            max_file_size: options.max_file_size,
+            min_file_size: options.min_file_size,
+        };
+
+        let action = if options.delete {
+            Action::Delete
+        } else {
+            Action::DryRun
+        };
+
+        ScanConfig::new(options.root_dir)
+            .with_filter(filter)
+            .with_keep_policy(options.keep.into())
+            .with_action(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_map_every_field_into_scan_config() {
+        let options = Options {
+            root_dir: PathBuf::from("/wherever"),
+            delete: true,
+            include_hidden_files: true,
+            keep: KeepPolicyArg::Oldest,
+            exclude_ext: Some(vec!["log".to_string()]),
+            exclude_dir: Some(vec!["target".to_string()]),
+            max_file_size: Some("10mb".parse().unwrap()),
+            min_file_size: Some("1kb".parse().unwrap()),
+        };
+
+        let config: ScanConfig = options.into();
+
+        assert_eq!(config.root_dir, PathBuf::from("/wherever"));
+        assert_eq!(config.action, Action::Delete);
+        assert_eq!(config.keep, KeepPolicy::Oldest);
+        assert!(config.filter.include_hidden_files);
+        assert_eq!(config.filter.exclude_extensions, vec!["log"]);
+        assert_eq!(config.filter.exclude_dirs, vec!["target"]);
+        assert_eq!(config.filter.max_file_size.unwrap().bytes(), 10 * 1_048_576);
+        assert_eq!(config.filter.min_file_size.unwrap().bytes(), 1024);
+    }
+
+    #[test]
+    fn options_with_no_optional_filters_map_to_defaults() {
+        let options = Options {
+            root_dir: PathBuf::from("/wherever"),
+            delete: false,
+            include_hidden_files: false,
+            keep: KeepPolicyArg::Newest,
+            exclude_ext: None,
+            exclude_dir: None,
+            max_file_size: None,
+            min_file_size: None,
+        };
+
+        let config: ScanConfig = options.into();
+
+        assert_eq!(config.action, Action::DryRun);
+        assert_eq!(config.keep, KeepPolicy::Newest);
+        assert!(!config.filter.include_hidden_files);
+        assert!(config.filter.exclude_extensions.is_empty());
+        assert!(config.filter.exclude_dirs.is_empty());
+        assert!(config.filter.max_file_size.is_none());
+        assert!(config.filter.min_file_size.is_none());
+    }
+}

@@ -1,0 +1,73 @@
+#[cfg(not(unix))]
+compile_error!("deduper currently supports Unix-like systems only");
+
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod fs;
+pub mod hash;
+pub mod pipeline;
+pub mod plan;
+
+pub use config::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
+pub use error::{DedupError, DedupResult};
+pub use events::{NoopObserver, Observer, Phase, ScanEvent};
+pub use fs::{FileIdentity, FileInfo};
+pub use pipeline::{DuplicateGroup, ScanReport, scan};
+pub use plan::{
+    DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, execute_deletion_plan,
+    plan_deletion,
+};
+
+/// High-level entry point for running duplicate detection, planning, and execution.
+pub struct Deduper<'a> {
+    config: ScanConfig,
+    observer: &'a dyn Observer,
+}
+
+impl<'a> Deduper<'a> {
+    pub fn new(config: ScanConfig) -> Self {
+        static NOOP: NoopObserver = NoopObserver;
+        Self {
+            config,
+            observer: &NOOP,
+        }
+    }
+
+    pub fn with_observer(mut self, observer: &'a dyn Observer) -> Self {
+        self.observer = observer;
+        self
+    }
+
+    pub fn config(&self) -> &ScanConfig {
+        &self.config
+    }
+
+    /// Runs the read-only discovery, fingerprinting, and full-hashing pipeline.
+    pub fn scan(&self) -> DedupResult<ScanReport> {
+        scan(&self.config, self.observer)
+    }
+
+    /// Converts a [`ScanReport`] into a [`DeletionPlan`] using the configured keep policy.
+    pub fn plan(&self, report: ScanReport) -> DeletionPlan {
+        plan_deletion(report.groups, self.config.keep)
+    }
+
+    /// Executes a [`DeletionPlan`] against the filesystem.
+    pub fn execute(&self, plan: &DeletionPlan) -> DedupResult<ExecutionReport> {
+        execute_deletion_plan(plan, self.observer)
+    }
+
+    /// Runs scan + plan, and executes the plan if `config.action` is [`Action::Delete`].
+    pub fn run(&self) -> DedupResult<(DeletionPlan, Option<ExecutionReport>)> {
+        let report = self.scan()?;
+        let plan = self.plan(report);
+
+        let execution = match self.config.action {
+            Action::DryRun => None,
+            Action::Delete => Some(self.execute(&plan)?),
+        };
+
+        Ok((plan, execution))
+    }
+}

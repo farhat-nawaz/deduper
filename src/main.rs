@@ -1,19 +1,27 @@
-#[cfg(not(unix))]
-compile_error!("deduper currently supports Unix-like systems only");
-
 mod cli;
-mod dedup;
-mod duplicates;
-mod error;
-mod files;
-mod fingerprint;
 
 use clap::Parser;
+use deduper::{Action, Deduper, ScanConfig};
+
+use crate::cli::output::{render_execution, render_plan};
+use crate::cli::progress::TerminalObserver;
 
 fn main() -> anyhow::Result<()> {
     let options = cli::Options::parse();
+    let config: ScanConfig = options.into();
+    let action = config.action;
 
-    dedup::run(options)?;
+    let observer = TerminalObserver::new();
+    let deduper = Deduper::new(config).with_observer(&observer);
+
+    let report = deduper.scan()?;
+    let plan = deduper.plan(report);
+    render_plan(&plan);
+
+    if action == Action::Delete {
+        let execution = deduper.execute(&plan)?;
+        render_execution(&execution);
+    }
 
     Ok(())
 }

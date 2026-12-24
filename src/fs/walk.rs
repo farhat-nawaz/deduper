@@ -1,0 +1,518 @@
+use std::path::Path;
+
+use walkdir::{DirEntry, WalkDir};
+
+use crate::config::FileFilter;
+use crate::error::{DedupError, DedupResult};
+use crate::fs::FileInfo;
+
+/// Recursively walks `root` and collects all regular files matching `criteria`.
+pub fn find_files(root: &Path, criteria: &FileFilter) -> DedupResult<Vec<FileInfo>> {
+    WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| should_descend(entry, criteria))
+        .filter(|entry| match entry {
+            Ok(entry) => should_keep(entry, criteria),
+            Err(_) => true,
+        })
+        .map(|entry| {
+            entry.map_err(|source| DedupError::WalkDir {
+                path: source
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.to_path_buf()),
+                source,
+            })
+        })
+        .map(|entry| FileInfo::try_from(entry?.into_path()))
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
+    if !entry.file_type().is_dir() {
+        return true;
+    }
+
+    // root should always be descended into, even if hidden
+    if entry.depth() == 0 {
+        return true;
+    }
+
+    if !criteria.include_hidden_files && is_hidden(entry.path()) {
+        return false;
+    }
+
+    let dir_name = entry.file_name().to_string_lossy();
+    !criteria.exclude_dirs.iter().any(|dir| dir == dir_name.as_ref())
+}
+
+fn should_keep(entry: &DirEntry, criteria: &FileFilter) -> bool {
+    let path = entry.path();
+
+    if !entry.file_type().is_file() {
+        return false;
+    }
+
+    if !criteria.include_hidden_files && is_hidden(path) {
+        return false;
+    }
+
+    // TODO: handle error case properly to maybe terminate scanning
+    let Ok(metadata) = entry.metadata() else {
+        return false;
+    };
+
+    if criteria
+        .max_file_size
+        .is_some_and(|max| metadata.len() > max.bytes())
+    {
+        return false;
+    }
+
+    if criteria
+        .min_file_size
+        .is_some_and(|min| metadata.len() < min.bytes())
+    {
+        return false;
+    }
+
+    !path.extension().is_some_and(|ext| {
+        let ext = ext.to_string_lossy();
+        criteria
+            .exclude_extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&ext))
+    })
+}
+
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use tempfile::tempdir;
+
+    // ---- helpers -------------------------------------------------------
+
+    fn no_filters() -> FileFilter {
+        FileFilter::default()
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write test file");
+        path
+    }
+
+    fn make_dir(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::create_dir(&path).expect("create test dir");
+        path
+    }
+
+    fn direntry_for(path: &Path) -> DirEntry {
+        let parent = path
+            .parent()
+            .expect("direntry_for needs a path with a parent");
+        WalkDir::new(parent)
+            .max_depth(1)
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|entry| entry.path() == path)
+            .expect("path should appear as a child of its own parent")
+    }
+
+    fn root_entry_for(path: &Path) -> DirEntry {
+        WalkDir::new(path)
+            .max_depth(0)
+            .into_iter()
+            .next()
+            .expect("path should yield an entry")
+            .expect("entry should be readable")
+    }
+
+    // ====================================================================
+    // 1. is_hidden
+    // ====================================================================
+
+    #[test]
+    fn dotfile_is_hidden() {
+        assert!(is_hidden(Path::new(".bashrc")));
+    }
+
+    #[test]
+    fn normal_file_is_not_hidden() {
+        assert!(!is_hidden(Path::new("bashrc")));
+    }
+
+    #[test]
+    fn only_the_final_component_is_checked() {
+        assert!(!is_hidden(Path::new("/some/.hidden/visible.txt")));
+        assert!(is_hidden(Path::new("/some/visible/.hidden_leaf")));
+    }
+
+    #[test]
+    fn root_path_has_no_file_name_and_is_not_hidden() {
+        assert!(!is_hidden(Path::new("/")));
+    }
+
+    // ====================================================================
+    // 2. should_descend
+    // ====================================================================
+
+    #[test]
+    fn non_directory_entries_always_descend() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), ".hidden_file", b"x");
+        let entry = direntry_for(&file);
+        assert!(should_descend(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn hidden_directory_is_skipped_by_default() {
+        let dir = tempdir().unwrap();
+        let hidden = make_dir(dir.path(), ".git");
+        let entry = direntry_for(&hidden);
+        assert!(!should_descend(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn hidden_directory_is_kept_with_include_hidden_files() {
+        let dir = tempdir().unwrap();
+        let hidden = make_dir(dir.path(), ".git");
+        let entry = direntry_for(&hidden);
+        let filter = FileFilter {
+            include_hidden_files: true,
+            ..no_filters()
+        };
+        assert!(should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn excluded_directory_name_is_skipped() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), "node_modules");
+        let entry = direntry_for(&target);
+        let filter = FileFilter {
+            exclude_dirs: vec!["node_modules".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn exclude_dirs_matches_whole_name_only() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), "mytargetdir");
+        let entry = direntry_for(&target);
+        let filter = FileFilter {
+            exclude_dirs: vec!["target".to_string()],
+            ..no_filters()
+        };
+        assert!(should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn exclude_dirs_matching_is_case_sensitive() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), "node_modules");
+        let entry = direntry_for(&target);
+        let filter = FileFilter {
+            exclude_dirs: vec!["Node_Modules".to_string()],
+            ..no_filters()
+        };
+        assert!(should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn exclude_dirs_applies_even_when_hidden_files_are_included() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), ".target");
+        let entry = direntry_for(&target);
+        let filter = FileFilter {
+            include_hidden_files: true,
+            exclude_dirs: vec![".target".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn non_excluded_non_hidden_directory_descends() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), "src");
+        let entry = direntry_for(&target);
+        assert!(should_descend(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn empty_exclude_dirs_list_excludes_nothing() {
+        let dir = tempdir().unwrap();
+        let target = make_dir(dir.path(), "anything");
+        let entry = direntry_for(&target);
+        let filter = FileFilter {
+            exclude_dirs: vec![],
+            ..no_filters()
+        };
+        assert!(should_descend(&entry, &filter));
+    }
+
+    #[test]
+    fn hidden_directory_is_always_descended_into_when_it_is_the_scan_root() {
+        let dir = tempdir().unwrap();
+        let hidden = make_dir(dir.path(), ".git");
+        let entry = root_entry_for(&hidden);
+        assert!(should_descend(&entry, &no_filters()));
+    }
+
+    // ====================================================================
+    // 3. should_keep
+    // ====================================================================
+
+    #[test]
+    fn plain_file_is_kept() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "readme.txt", b"hello");
+        let entry = direntry_for(&file);
+        assert!(should_keep(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn directories_are_never_kept() {
+        let dir = tempdir().unwrap();
+        let sub = make_dir(dir.path(), "sub");
+        let entry = direntry_for(&sub);
+        assert!(!should_keep(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn hidden_file_is_dropped_by_default() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), ".env", b"secret=1");
+        let entry = direntry_for(&file);
+        assert!(!should_keep(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn hidden_file_is_kept_with_include_hidden_files() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), ".env", b"secret=1");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            include_hidden_files: true,
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn dotfile_with_a_second_dot_still_has_an_extension() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), ".config.bak", b"x");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            include_hidden_files: true,
+            exclude_extensions: vec!["bak".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn file_with_excluded_extension_is_dropped() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "video.mp4", b"binary");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["mp4".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn file_with_non_excluded_extension_is_kept() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "notes.txt", b"binary");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["mp4".to_string()],
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn exclude_list_membership_checks_the_whole_list_not_just_the_first_item() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "video.mov", b"x");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["mp4".to_string(), "iso".to_string(), "mov".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn empty_exclude_extensions_list_excludes_nothing() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "anything.xyz", b"x");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec![],
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn extensionless_file_is_kept_with_no_exclusions() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "Makefile", b"all:\n\techo hi");
+        let entry = direntry_for(&file);
+        assert!(should_keep(&entry, &no_filters()));
+    }
+
+    #[test]
+    fn extensionless_file_is_kept_even_with_exclusions_configured() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "LICENSE", b"MIT");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["log".to_string(), "tmp".to_string()],
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn extension_exclusion_is_case_insensitive_for_the_files_extension() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "IMAGE.JPG", b"binary");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["jpg".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn extension_exclusion_is_case_insensitive_for_the_configured_list() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "image.jpg", b"binary");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec!["JPG".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn only_the_final_extension_component_is_matched() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "archive.tar.gz", b"binary");
+        let entry = direntry_for(&file);
+
+        let filter_gz = FileFilter {
+            exclude_extensions: vec!["gz".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter_gz));
+
+        let filter_tar = FileFilter {
+            exclude_extensions: vec!["tar".to_string()],
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter_tar));
+    }
+
+    #[test]
+    fn file_exactly_at_max_size_is_kept() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "exact.bin", &vec![0u8; 1024]);
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            max_file_size: Some("1024b".parse().unwrap()),
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn file_one_byte_over_max_size_is_dropped() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "over.bin", &vec![0u8; 1025]);
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            max_file_size: Some("1024b".parse().unwrap()),
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn file_exactly_at_min_size_is_kept() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "exact.bin", &vec![0u8; 1024]);
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            min_file_size: Some("1024b".parse().unwrap()),
+            ..no_filters()
+        };
+        assert!(should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn file_one_byte_under_min_size_is_dropped() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "under.bin", &vec![0u8; 1023]);
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            min_file_size: Some("1024b".parse().unwrap()),
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn unreadable_metadata_is_treated_as_excluded() {
+        // Removing the file after acquiring its DirEntry forces entry.metadata()
+        // to fail with NotFound on Unix (unlike chmod 000 on a file, which still
+        // permits stat()).
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "vanished.bin", b"secret");
+        let entry = direntry_for(&file);
+        std::fs::remove_file(&file).unwrap();
+
+        assert!(!should_keep(&entry, &no_filters()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipes_are_excluded_before_they_would_ever_be_opened() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+
+        unsafe extern "C" {
+            fn mkfifo(path: *const c_char, mode: u32) -> c_int;
+        }
+
+        let dir = tempdir().unwrap();
+        let fifo_path = dir.path().join("a_pipe");
+        let c_path = CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let result = unsafe { mkfifo(c_path.as_ptr(), 0o644) };
+        assert_eq!(result, 0, "mkfifo(2) failed unexpectedly");
+
+        let entry = direntry_for(&fifo_path);
+        assert!(!should_keep(&entry, &no_filters()));
+    }
+}

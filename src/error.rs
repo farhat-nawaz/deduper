@@ -44,8 +44,6 @@ pub enum DedupError {
         #[source]
         source: std::io::Error,
     },
-    // #[error("failed to read file")]
-    // FileRead(#[from] std::io::Error),
 }
 
-pub(crate) type DedupResult<T> = Result<T, DedupError>;
+pub type DedupResult<T> = Result<T, DedupError>;
