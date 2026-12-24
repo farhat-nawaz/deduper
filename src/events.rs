@@ -1,0 +1,41 @@
+use std::path::Path;
+
+/// Pipeline phase reported via [`ScanEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Discover,
+    Fingerprint,
+    FullHash,
+    Execute,
+}
+
+/// Structured lifecycle and progress events emitted during a scan or execution.
+#[derive(Debug, Clone, Copy)]
+pub enum ScanEvent<'a> {
+    PhaseStarted(Phase),
+    ProcessingFile(&'a Path),
+    FileDeleted(&'a Path),
+    PhaseFinished(Phase),
+}
+
+/// Sink for receiving progress and lifecycle events from the deduplication engine.
+pub trait Observer {
+    fn on_event(&self, event: ScanEvent<'_>);
+}
+
+/// An [`Observer`] that ignores all events.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopObserver;
+
+impl Observer for NoopObserver {
+    fn on_event(&self, _event: ScanEvent<'_>) {}
+}
+
+impl<F> Observer for F
+where
+    F: Fn(ScanEvent<'_>),
+{
+    fn on_event(&self, event: ScanEvent<'_>) {
+        self(event);
+    }
+}
