@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 use blake3::{Hash, Hasher};
 
@@ -11,16 +11,20 @@ const CHUNK_SIZE: u64 = 64 * 1024;
 // sample size of 192 KiB total
 const SAMPLE_SIZE: u64 = 3 * CHUNK_SIZE;
 
+/// Scratch buffer size (64 KiB) required by [`fingerprint_file_with_buf`].
+pub(crate) const FINGERPRINT_BUF_SIZE: usize = CHUNK_SIZE as usize;
+
 /// A cheap, content-based fingerprint used to group candidate duplicates.
 ///
 /// The fingerprint consists of the file size and a BLAKE3 hash of
 /// 64 KiB samples from the start, middle, and end of sufficiently
-/// large files. It is a candidate key, not proof that two files
-/// have identical contents.
+/// large files. For files smaller than 192 KiB, the entire file is hashed
+/// and [`Fingerprint::is_full_hash`] returns `true`.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct Fingerprint {
     size: u64,
     partial_hash: Hash,
+    is_full: bool,
 }
 
 impl Fingerprint {
@@ -31,9 +35,28 @@ impl Fingerprint {
     pub fn partial_hash(&self) -> Hash {
         self.partial_hash
     }
+
+    /// Returns `true` when the entire file was hashed during fingerprinting
+    /// (below the 192 KiB sampling threshold), eliminating the need for a
+    /// second full-hash pass.
+    pub fn is_full_hash(&self) -> bool {
+        self.is_full
+    }
 }
 
 pub fn fingerprint_file(file_info: &FileInfo) -> DedupResult<Fingerprint> {
+    let mut buffer = vec![0u8; FINGERPRINT_BUF_SIZE];
+    fingerprint_file_with_buf(file_info, &mut buffer)
+}
+
+/// Computes a [`Fingerprint`] using a caller-supplied scratch buffer of at
+/// least [`FINGERPRINT_BUF_SIZE`] bytes to avoid per-file heap allocations.
+pub(crate) fn fingerprint_file_with_buf(
+    file_info: &FileInfo,
+    buffer: &mut [u8],
+) -> DedupResult<Fingerprint> {
+    debug_assert!(buffer.len() >= FINGERPRINT_BUF_SIZE);
+
     let mut file = fs::File::open(&file_info.path).map_err(|source| DedupError::Open {
         path: file_info.path.clone(),
         source,
@@ -50,32 +73,42 @@ pub fn fingerprint_file(file_info: &FileInfo) -> DedupResult<Fingerprint> {
         })?
         .len();
     let mut hasher = Hasher::new();
+    let chunk_buf = &mut buffer[..FINGERPRINT_BUF_SIZE];
 
-    let recorded_size = if actual_size >= SAMPLE_SIZE {
-        let mut buffer = vec![0; CHUNK_SIZE as usize];
+    let (recorded_size, is_full) = if actual_size >= SAMPLE_SIZE {
         hasher.update(b"START");
-        file.read_exact(&mut buffer).map_err(error)?;
-        hasher.update(&buffer);
+        file.read_exact(chunk_buf).map_err(error)?;
+        hasher.update(chunk_buf);
 
         hasher.update(b"MIDDLE");
         let middle_chunk = (actual_size - CHUNK_SIZE) / 2;
         file.seek(SeekFrom::Start(middle_chunk)).map_err(error)?;
-        file.read_exact(&mut buffer).map_err(error)?;
-        hasher.update(&buffer);
+        file.read_exact(chunk_buf).map_err(error)?;
+        hasher.update(chunk_buf);
 
         hasher.update(b"END");
         let end_chunk = actual_size - CHUNK_SIZE;
         file.seek(SeekFrom::Start(end_chunk)).map_err(error)?;
-        file.read_exact(&mut buffer).map_err(error)?;
-        hasher.update(&buffer);
-        actual_size
+        file.read_exact(chunk_buf).map_err(error)?;
+        hasher.update(chunk_buf);
+        (actual_size, false)
     } else {
-        io::copy(&mut file, &mut hasher).map_err(error)?
+        let mut total_read = 0u64;
+        loop {
+            let n = file.read(chunk_buf).map_err(error)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk_buf[..n]);
+            total_read += n as u64;
+        }
+        (total_read, true)
     };
 
     Ok(Fingerprint {
         size: recorded_size,
         partial_hash: hasher.finalize(),
+        is_full,
     })
 }
 

@@ -13,9 +13,10 @@ dry-run) or deletes the redundant copies to reclaim disk space.
 
 - **Content-based, not name-based** — duplicates are found by hashing file
   contents with BLAKE3, so renamed or relocated copies are still caught.
-- **Two-stage detection** — a cheap sampled fingerprint groups candidates
-  first; only files that collide on the cheap check get a full byte-for-byte
-  hash.
+- **Multi-stage detection** — unique-sized files are eliminated in memory
+  with zero disk reads, same-size candidates are fingerprinted in parallel
+  (reusing the full hash for files `< 192 KiB`), and only large colliding
+  candidates pay for a full byte-for-byte hash.
 - **Configurable keep policy** — keep the newest or oldest file in each
   duplicate group.
 - **Filtering** — exclude by extension, exclude by directory name, restrict
@@ -31,21 +32,24 @@ dry-run) or deletes the redundant copies to reclaim disk space.
 
 ```
 walk directory tree
-      │  (skip non-regular files / hidden / excluded dirs / excluded extensions / out-of-range sizes)
+      │  (skip non-regular files / hidden / excluded dirs / excluded extensions / empty / out-of-range sizes)
       ▼
-fingerprint every remaining file
+collapse hard links by (dev, ino) & group by exact file size
+      │  unique-sized files are dropped immediately with zero file reads
+      ▼
+fingerprint remaining same-size files in parallel
       │  size + BLAKE3 hash of the first/middle/last 64 KiB
-      │  (whole file if smaller than 192 KiB)
+      │  (whole file if smaller than 192 KiB — already a confirmed full hash!)
       ▼
-group files that share a fingerprint  ── candidates, not yet confirmed
+group files that share a fingerprint  ── candidates (< 192 KiB skip next stage)
       ▼
-fully hash every file in a candidate group (BLAKE3, entire contents)
+fully hash remaining >= 192 KiB candidate groups in parallel (BLAKE3, entire contents)
       ▼
 group files that share a full hash  ── confirmed duplicates
       ▼
 pick a "keeper" per group (newest or oldest)
       ▼
-report the plan  →  (with --delete) verify identity & remove duplicates
+report the plan  →  (with --delete) verify keeper & targets via lstat, then remove
 ```
 
 The fingerprint is intentionally cheap: for large files it only reads
@@ -93,6 +97,7 @@ deduper <ROOT_DIR> [OPTIONS]
 | `--exclude-dir <a,b,c>` | Comma-separated list of directory names to skip | none |
 | `--max-file-size <SIZE>` | Skip files larger than `SIZE` | none |
 | `--min-file-size <SIZE>` | Skip files smaller than `SIZE` | none |
+| `-j`, `--threads <N>` | Worker threads for hashing | CPU core count |
 
 **Size format:** an integer immediately followed by a unit — `B`, `KB`/`KiB`,
 `MB`/`MiB`, or `GB`/`GiB` (case-insensitive). A unit is required; bare

@@ -21,8 +21,9 @@ pub enum ScanEvent<'a> {
     PhaseFinished(Phase),
 }
 
-/// Sink for receiving progress and lifecycle events from the deduplication engine.
-pub trait Observer {
+/// Thread-safe sink for receiving progress and lifecycle events from the
+/// deduplication engine.
+pub trait Observer: Sync {
     fn on_event(&self, event: ScanEvent<'_>);
 }
 
@@ -36,7 +37,7 @@ impl Observer for NoopObserver {
 
 impl<F> Observer for F
 where
-    F: Fn(ScanEvent<'_>),
+    F: Fn(ScanEvent<'_>) + Sync,
 {
     fn on_event(&self, event: ScanEvent<'_>) {
         self(event);

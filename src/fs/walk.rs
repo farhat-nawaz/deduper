@@ -11,21 +11,17 @@ pub fn find_files(root: &Path, criteria: &FileFilter) -> DedupResult<Vec<FileInf
     WalkDir::new(root)
         .into_iter()
         .filter_entry(|entry| should_descend(entry, criteria))
-        .filter(|entry| match entry {
-            Ok(entry) => should_keep(entry, criteria),
-            Err(_) => true,
-        })
-        .map(|entry| {
-            entry.map_err(|source| DedupError::WalkDir {
+        .filter_map(|entry| match entry {
+            Ok(entry) => keep_entry_as_file_info(entry, criteria),
+            Err(source) => Some(Err(DedupError::WalkDir {
                 path: source
                     .path()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| root.to_path_buf()),
                 source,
-            })
+            })),
         })
-        .map(|entry| FileInfo::try_from(entry?.into_path()))
-        .collect::<Result<Vec<_>, _>>()
+        .collect()
 }
 
 fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
@@ -49,47 +45,58 @@ fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
         .any(|dir| dir == dir_name.as_ref())
 }
 
+/// Filters `entry` and builds [`FileInfo`] from a single `entry.metadata()` call.
+fn keep_entry_as_file_info(
+    entry: DirEntry,
+    criteria: &FileFilter,
+) -> Option<DedupResult<FileInfo>> {
+    let metadata = kept_metadata(&entry, criteria)?;
+    Some(FileInfo::from_metadata(entry.into_path(), &metadata))
+}
+
+#[cfg(test)]
 fn should_keep(entry: &DirEntry, criteria: &FileFilter) -> bool {
+    kept_metadata(entry, criteria).is_some()
+}
+
+fn kept_metadata(entry: &DirEntry, criteria: &FileFilter) -> Option<std::fs::Metadata> {
     let path = entry.path();
 
     if !entry.file_type().is_file() {
-        return false;
+        return None;
     }
 
     if !criteria.include_hidden_files && is_hidden(path) {
-        return false;
+        return None;
     }
 
-    // TODO: handle error case properly to maybe terminate scanning
-    let Ok(metadata) = entry.metadata() else {
-        return false;
-    };
-
-    if !criteria.include_empty_files && metadata.len() == 0 {
-        return false;
-    }
-
-    if criteria
-        .max_file_size
-        .is_some_and(|max| metadata.len() > max.bytes())
-    {
-        return false;
-    }
-
-    if criteria
-        .min_file_size
-        .is_some_and(|min| metadata.len() < min.bytes())
-    {
-        return false;
-    }
-
-    !path.extension().is_some_and(|ext| {
+    if path.extension().is_some_and(|ext| {
         let ext = ext.to_string_lossy();
         criteria
             .exclude_extensions
             .iter()
             .any(|e| e.eq_ignore_ascii_case(&ext))
-    })
+    }) {
+        return None;
+    }
+
+    // TODO: handle error case properly to maybe terminate scanning
+    let metadata = entry.metadata().ok()?;
+    let len = metadata.len();
+
+    if !criteria.include_empty_files && len == 0 {
+        return None;
+    }
+
+    if criteria.max_file_size.is_some_and(|max| len > max.bytes()) {
+        return None;
+    }
+
+    if criteria.min_file_size.is_some_and(|min| len < min.bytes()) {
+        return None;
+    }
+
+    Some(metadata)
 }
 
 fn is_hidden(path: &Path) -> bool {
