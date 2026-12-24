@@ -17,8 +17,9 @@ fn main() -> anyhow::Result<()> {
     let deduper = Deduper::new(config).with_observer(&observer);
 
     let report = deduper.scan()?;
+    let warning_count = report.warnings.len();
     let plan = deduper.plan(report);
-    render_plan(&plan);
+    render_plan(&plan, warning_count);
 
     if action == Action::Delete && plan.total_deletable_files() > 0 {
         if !skip_confirmation && !confirm_deletion(&plan)? {

@@ -10,7 +10,7 @@ pub mod pipeline;
 pub mod plan;
 
 pub use config::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
-pub use error::{DedupError, DedupResult};
+pub use error::{DedupError, DedupResult, ScanWarning};
 pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
 pub use pipeline::{DuplicateGroup, ScanReport, scan};

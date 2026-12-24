@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -44,6 +45,39 @@ pub enum DedupError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// A non-fatal I/O error encountered during scanning when running in
+/// warn-and-continue mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanWarning {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl ScanWarning {
+    pub fn from_error(err: &DedupError) -> Self {
+        let (path, detail) = match err {
+            DedupError::Open { path, source }
+            | DedupError::Read { path, source }
+            | DedupError::Metadata { path, source }
+            | DedupError::Delete { path, source } => (path.clone(), format!("{err}: {source}")),
+            DedupError::WalkDir { path, source } => (path.clone(), format!("{err}: {source}")),
+            DedupError::IdentityChanged { path } => (path.clone(), err.to_string()),
+            DedupError::InvalidArgument { message } => (PathBuf::new(), message.clone()),
+        };
+
+        Self {
+            path,
+            message: detail,
+        }
+    }
+}
+
+impl fmt::Display for ScanWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
 }
 
 pub type DedupResult<T> = Result<T, DedupError>;

@@ -3,25 +3,69 @@ use std::path::Path;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::FileFilter;
-use crate::error::{DedupError, DedupResult};
+use crate::error::{DedupError, DedupResult, ScanWarning};
+use crate::events::{NoopObserver, Observer, ScanEvent};
 use crate::fs::FileInfo;
 
 /// Recursively walks `root` and collects all regular files matching `criteria`.
+/// Fails immediately on traversal or metadata errors.
 pub fn find_files(root: &Path, criteria: &FileFilter) -> DedupResult<Vec<FileInfo>> {
-    WalkDir::new(root)
+    let mut warnings = Vec::new();
+    find_files_with_warnings(root, criteria, true, &NoopObserver, &mut warnings)
+}
+
+/// Recursively walks `root`, either failing fast (`strict = true`) or recording
+/// non-fatal I/O errors into `warnings` while continuing traversal.
+/// Errors reading `root` itself (depth 0) are always fatal.
+pub(crate) fn find_files_with_warnings(
+    root: &Path,
+    criteria: &FileFilter,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
+) -> DedupResult<Vec<FileInfo>> {
+    let mut files = Vec::new();
+
+    for entry in WalkDir::new(root)
         .into_iter()
         .filter_entry(|entry| should_descend(entry, criteria))
-        .filter_map(|entry| match entry {
-            Ok(entry) => keep_entry_as_file_info(entry, criteria),
-            Err(source) => Some(Err(DedupError::WalkDir {
-                path: source
-                    .path()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| root.to_path_buf()),
-                source,
-            })),
-        })
-        .collect()
+    {
+        match entry {
+            Ok(entry) => match extract_kept_file_info(entry, criteria) {
+                Ok(Some(file)) => {
+                    observer.on_event(ScanEvent::ProcessingFile(&file.path));
+                    files.push(file);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if strict {
+                        return Err(err);
+                    }
+                    let warning = ScanWarning::from_error(&err);
+                    observer.on_event(ScanEvent::Warning(&warning));
+                    warnings.push(warning);
+                }
+            },
+            Err(source) => {
+                let is_root_error = source.depth() == 0;
+                let err = DedupError::WalkDir {
+                    path: source
+                        .path()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| root.to_path_buf()),
+                    source,
+                };
+                if strict || is_root_error {
+                    return Err(err);
+                }
+                let warning = ScanWarning::from_error(&err);
+                observer.on_event(ScanEvent::Warning(&warning));
+                warnings.push(warning);
+            }
+        }
+    }
+
+    Ok(files)
 }
 
 fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
@@ -45,29 +89,32 @@ fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
         .any(|dir| dir == dir_name.as_ref())
 }
 
-/// Filters `entry` and builds [`FileInfo`] from a single `entry.metadata()` call.
-fn keep_entry_as_file_info(
-    entry: DirEntry,
-    criteria: &FileFilter,
-) -> Option<DedupResult<FileInfo>> {
-    let metadata = kept_metadata(&entry, criteria)?;
-    Some(FileInfo::from_metadata(entry.into_path(), &metadata))
+/// Filters `entry` and builds [`FileInfo`] from a single `entry.metadata()` call,
+/// surfacing metadata errors rather than silently dropping them.
+fn extract_kept_file_info(entry: DirEntry, criteria: &FileFilter) -> DedupResult<Option<FileInfo>> {
+    match kept_metadata(&entry, criteria)? {
+        Some(metadata) => FileInfo::from_metadata(entry.into_path(), &metadata).map(Some),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
 fn should_keep(entry: &DirEntry, criteria: &FileFilter) -> bool {
-    kept_metadata(entry, criteria).is_some()
+    matches!(kept_metadata(entry, criteria), Ok(Some(_)))
 }
 
-fn kept_metadata(entry: &DirEntry, criteria: &FileFilter) -> Option<std::fs::Metadata> {
+fn kept_metadata(
+    entry: &DirEntry,
+    criteria: &FileFilter,
+) -> DedupResult<Option<std::fs::Metadata>> {
     let path = entry.path();
 
     if !entry.file_type().is_file() {
-        return None;
+        return Ok(None);
     }
 
     if !criteria.include_hidden_files && is_hidden(path) {
-        return None;
+        return Ok(None);
     }
 
     if path.extension().is_some_and(|ext| {
@@ -75,34 +122,35 @@ fn kept_metadata(entry: &DirEntry, criteria: &FileFilter) -> Option<std::fs::Met
         criteria
             .exclude_extensions
             .iter()
-            .any(|e| e.eq_ignore_ascii_case(&ext))
+            .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
     }) {
-        return None;
+        return Ok(None);
     }
 
-    // TODO: handle error case properly to maybe terminate scanning
-    let metadata = entry.metadata().ok()?;
+    let metadata = entry.metadata().map_err(|source| DedupError::WalkDir {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let len = metadata.len();
 
     if !criteria.include_empty_files && len == 0 {
-        return None;
+        return Ok(None);
     }
 
     if criteria.max_file_size.is_some_and(|max| len > max.bytes()) {
-        return None;
+        return Ok(None);
     }
 
     if criteria.min_file_size.is_some_and(|min| len < min.bytes()) {
-        return None;
+        return Ok(None);
     }
 
-    Some(metadata)
+    Ok(Some(metadata))
 }
 
 fn is_hidden(path: &Path) -> bool {
     path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with('.'))
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 #[cfg(test)]
@@ -174,6 +222,18 @@ mod tests {
     #[test]
     fn root_path_has_no_file_name_and_is_not_hidden() {
         assert!(!is_hidden(Path::new("/")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_dotfile_is_still_detected_as_hidden() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let hidden = Path::new(OsStr::from_bytes(b".secret_\xff_file"));
+        let visible = Path::new(OsStr::from_bytes(b"visible_\xff_file"));
+        assert!(is_hidden(hidden));
+        assert!(!is_hidden(visible));
     }
 
     // ====================================================================
@@ -345,6 +405,18 @@ mod tests {
         let entry = direntry_for(&file);
         let filter = FileFilter {
             exclude_extensions: vec!["mp4".to_string()],
+            ..no_filters()
+        };
+        assert!(!should_keep(&entry, &filter));
+    }
+
+    #[test]
+    fn excluded_extension_with_leading_dot_is_dropped() {
+        let dir = tempdir().unwrap();
+        let file = write_file(dir.path(), "video.mp4", b"binary");
+        let entry = direntry_for(&file);
+        let filter = FileFilter {
+            exclude_extensions: vec![" .MP4 ".to_string()],
             ..no_filters()
         };
         assert!(!should_keep(&entry, &filter));

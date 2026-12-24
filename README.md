@@ -93,15 +93,20 @@ deduper <ROOT_DIR> [OPTIONS]
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
 | `--include-empty` | Include 0-byte (empty) files in duplicate detection | off |
 | `--keep <newest\|oldest>` | Which file in a duplicate group to keep | `newest` |
-| `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip | none |
+| `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip (leading `.` optional) | none |
 | `--exclude-dir <a,b,c>` | Comma-separated list of directory names to skip | none |
 | `--max-file-size <SIZE>` | Skip files larger than `SIZE` | none |
 | `--min-file-size <SIZE>` | Skip files smaller than `SIZE` | none |
 | `-j`, `--threads <N>` | Worker threads for hashing | CPU core count |
+| `--strict` / `--fail-fast` | Abort on the first non-fatal I/O or permission error | off (warn & continue) |
+| `-V`, `--version` | Print version information | — |
 
-**Size format:** an integer immediately followed by a unit — `B`, `KB`/`KiB`,
-`MB`/`MiB`, or `GB`/`GiB` (case-insensitive). A unit is required; bare
-numbers like `500` are rejected. Examples: `500MB`, `2GiB`, `100kb`.
+**Size format:** a number (integers or decimals like `1.5MB`) followed by a
+unit (optional whitespace allowed). Decimal SI units (`KB`, `MB`, `GB`, `TB`)
+use powers of 1000; binary IEC units (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`,
+`T`/`TiB`) use powers of 1024; `B` is raw bytes (case-insensitive). A unit is
+required; bare numbers like `500` are rejected. Examples: `500MB`, `2GiB`,
+`1.5 MiB`, `100kb`.
 
 ### Examples
 

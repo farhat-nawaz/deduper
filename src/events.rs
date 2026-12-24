@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::error::ScanWarning;
 use crate::plan::SkipReason;
 
 /// Pipeline phase reported via [`ScanEvent`].
@@ -18,6 +19,7 @@ pub enum ScanEvent<'a> {
     ProcessingFile(&'a Path),
     FileDeleted(&'a Path),
     FileSkipped { path: &'a Path, reason: SkipReason },
+    Warning(&'a ScanWarning),
     PhaseFinished(Phase),
 }
 
