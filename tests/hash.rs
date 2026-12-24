@@ -231,6 +231,24 @@ fn fingerprinting_does_not_modify_the_file() {
 }
 
 #[test]
+fn fingerprint_reflects_content_appended_after_discovery() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("growing.bin");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let stale_info = info_for(&path);
+    assert_eq!(stale_info.size, 10);
+
+    // Append more data after FileInfo was captured.
+    std::fs::write(&path, b"0123456789_appended_bytes").unwrap();
+    let fresh_info = info_for(&path);
+
+    let from_stale = fingerprint_file(&stale_info).unwrap();
+    let from_fresh = fingerprint_file(&fresh_info).unwrap();
+    assert_eq!(from_stale.size(), fresh_info.size);
+    assert_eq!(from_stale, from_fresh);
+}
+
+#[test]
 #[ignore = "slow: allocates a multi-GB sparse file"]
 fn multi_gigabyte_sparse_file_fingerprints_without_panicking() {
     let file = NamedTempFile::new().unwrap();

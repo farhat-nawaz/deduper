@@ -154,6 +154,7 @@ fn all_filters_combine_with_and_semantics() {
         exclude_extensions: vec!["log".to_string()],
         exclude_dirs: vec!["vendor".to_string()],
         include_hidden_files: false,
+        include_empty_files: false,
         min_file_size: Some("100b".parse().unwrap()),
         max_file_size: Some("1000b".parse().unwrap()),
     };
@@ -342,4 +343,41 @@ fn remove_verified_file_deletes_unchanged_file() {
 
     remove_verified_file(&info).unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn empty_files_are_skipped_by_default_and_included_with_flag() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "empty.txt", b"");
+    let non_empty = write_file(dir.path(), "non_empty.txt", b"x");
+
+    let default = find_files(dir.path(), &FileFilter::default()).unwrap();
+    assert_eq!(sorted_paths(default), vec![non_empty]);
+
+    let filter = FileFilter {
+        include_empty_files: true,
+        ..FileFilter::default()
+    };
+    let with_empty = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(with_empty.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_replaced_by_symlink_fails_identity_check() {
+    let dir = tempdir().unwrap();
+    let target = write_file(dir.path(), "target.bin", b"same content");
+    let dup = write_file(dir.path(), "dup.bin", b"same content");
+    let info = FileInfo::try_from(dup.clone()).unwrap();
+
+    // Replace the regular file with a symlink pointing to `target`.
+    std::fs::remove_file(&dup).unwrap();
+    std::os::unix::fs::symlink(&target, &dup).unwrap();
+
+    assert!(!file_identity_is_preserved(&info));
+    assert!(matches!(
+        remove_verified_file(&info),
+        Err(DedupError::IdentityChanged { .. })
+    ));
+    assert!(dup.symlink_metadata().unwrap().file_type().is_symlink());
 }

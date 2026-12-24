@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deduper::{
-    Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileIdentity,
-    FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, ScanConfig, ScanEvent,
+    Action, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter, FileIdentity,
+    FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, ScanConfig, ScanEvent, SkipReason,
     execute_deletion_plan, plan_deletion,
 };
 use tempfile::tempdir;
@@ -112,23 +112,114 @@ fn execute_deletion_plan_removes_duplicates_and_retains_keeper() {
 }
 
 #[test]
-fn execute_deletion_plan_aborts_if_target_changed_on_disk() {
+fn execute_deletion_plan_skips_modified_target_and_continues() {
     let dir = tempdir().unwrap();
-    let keeper = write_file(dir.path(), "keeper.bin", b"identical bytes");
-    let dup = write_file(dir.path(), "dup.bin", b"identical bytes");
+    let keeper1 = write_file(dir.path(), "keeper1.bin", b"group one bytes");
+    let modified_dup = write_file(dir.path(), "modified_dup.bin", b"group one bytes");
+    let keeper2 = write_file(dir.path(), "keeper2.bin", b"group two bytes");
+    let intact_dup = write_file(dir.path(), "intact_dup.bin", b"group two bytes");
+
+    let plan = DeletionPlan {
+        groups: vec![
+            DeletionGroup {
+                keeper: keeper1.clone(),
+                to_delete: vec![modified_dup.clone()],
+            },
+            DeletionGroup {
+                keeper: keeper2.clone(),
+                to_delete: vec![intact_dup.clone()],
+            },
+        ],
+    };
+
+    std::fs::write(&modified_dup.path, b"modified before deletion").unwrap();
+
+    let report = execute_deletion_plan(&plan, &NoopObserver).unwrap();
+
+    assert_eq!(report.deleted_count, 1);
+    assert_eq!(report.skipped_count, 1);
+    assert_eq!(report.groups[0].skipped.len(), 1);
+    assert_eq!(report.groups[0].skipped[0].path, modified_dup.path);
+    assert_eq!(
+        report.groups[0].skipped[0].reason,
+        SkipReason::IdentityChanged
+    );
+    assert!(modified_dup.path.exists());
+    assert!(!intact_dup.path.exists());
+    assert!(keeper1.path.exists());
+    assert!(keeper2.path.exists());
+}
+
+#[test]
+fn execute_deletion_plan_spares_duplicates_when_keeper_vanishes() {
+    let dir = tempdir().unwrap();
+    let keeper = write_file(dir.path(), "keeper.bin", b"precious bytes");
+    let dup1 = write_file(dir.path(), "dup1.bin", b"precious bytes");
+    let dup2 = write_file(dir.path(), "dup2.bin", b"precious bytes");
 
     let plan = DeletionPlan {
         groups: vec![DeletionGroup {
             keeper: keeper.clone(),
-            to_delete: vec![dup.clone()],
+            to_delete: vec![dup1.clone(), dup2.clone()],
         }],
     };
 
-    std::fs::write(&dup.path, b"modified before deletion").unwrap();
+    // Keeper disappears mid-run before execution starts.
+    std::fs::remove_file(&keeper.path).unwrap();
 
-    let result = execute_deletion_plan(&plan, &NoopObserver);
-    assert!(matches!(result, Err(DedupError::IdentityChanged { .. })));
-    assert!(dup.path.exists());
+    let report = execute_deletion_plan(&plan, &NoopObserver).unwrap();
+
+    assert_eq!(report.deleted_count, 0);
+    assert_eq!(report.skipped_count, 2);
+    assert!(report.groups[0].removed.is_empty());
+    assert_eq!(report.groups[0].skipped.len(), 2);
+    assert!(
+        report.groups[0]
+            .skipped
+            .iter()
+            .all(|s| s.reason == SkipReason::KeeperChanged)
+    );
+    assert!(dup1.path.exists());
+    assert!(dup2.path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_are_not_reported_as_duplicates() {
+    let dir = tempdir().unwrap();
+    let original = write_file(dir.path(), "original.bin", b"shared inode content");
+    let hardlink = dir.path().join("hardlink.bin");
+    std::fs::hard_link(&original.path, &hardlink).unwrap();
+
+    let report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+    assert!(
+        report.groups.is_empty(),
+        "hard links to the same inode must not be reported as duplicates"
+    );
+
+    // Adding an independent copy with identical content should produce a group of 2, not 3.
+    let _copy = write_file(dir.path(), "copy.bin", b"shared inode content");
+    let report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+}
+
+#[test]
+fn empty_files_are_skipped_by_default_and_included_when_enabled() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "empty_a.txt", b"");
+    write_file(dir.path(), "empty_b.txt", b"");
+
+    let default_report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+    assert!(default_report.groups.is_empty());
+
+    let with_empty_config = ScanConfig::new(dir.path()).with_filter(FileFilter {
+        include_empty_files: true,
+        ..FileFilter::default()
+    });
+    let with_empty_report = Deduper::new(with_empty_config).scan().unwrap();
+    assert_eq!(with_empty_report.groups.len(), 1);
+    assert_eq!(with_empty_report.groups[0].files.len(), 2);
 }
 
 // ====================================================================
@@ -165,7 +256,9 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
     let observer = |event: ScanEvent<'_>| match event {
         ScanEvent::PhaseStarted(phase) => started_phases.borrow_mut().push(phase),
         ScanEvent::FileDeleted(path) => deleted_paths.borrow_mut().push(path.to_path_buf()),
-        ScanEvent::ProcessingFile(_) | ScanEvent::PhaseFinished(_) => {}
+        ScanEvent::ProcessingFile(_)
+        | ScanEvent::FileSkipped { .. }
+        | ScanEvent::PhaseFinished(_) => {}
     };
 
     let config = ScanConfig::new(dir.path()).with_action(Action::Delete);

@@ -44,6 +44,7 @@ pub struct FileFilter {
     pub exclude_extensions: Vec<String>,
     pub exclude_dirs: Vec<String>,
     pub include_hidden_files: bool,
+    pub include_empty_files: bool,
     pub max_file_size: Option<FileSize>,
     pub min_file_size: Option<FileSize>,
 }

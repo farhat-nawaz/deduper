@@ -39,6 +39,7 @@ impl Observer for TerminalObserver {
             }
             ScanEvent::PhaseStarted(_)
             | ScanEvent::FileDeleted(_)
+            | ScanEvent::FileSkipped { .. }
             | ScanEvent::PhaseFinished(_) => {}
         }
     }

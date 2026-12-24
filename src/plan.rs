@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use crate::config::KeepPolicy;
-use crate::error::DedupResult;
+use crate::error::{DedupError, DedupResult};
 use crate::events::{Observer, Phase, ScanEvent};
-use crate::fs::{FileInfo, ops::remove_verified_file};
+use crate::fs::FileInfo;
+use crate::fs::ops::{file_identity_is_preserved, remove_verified_file};
 use crate::pipeline::DuplicateGroup;
 
 /// A planned action for a single duplicate group: one keeper and the files to remove.
@@ -38,11 +39,28 @@ impl DeletionPlan {
     }
 }
 
+/// Reason a scheduled deletion was skipped during execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The target file changed, vanished, or was replaced since discovery.
+    IdentityChanged,
+    /// The group's keeper changed or vanished, so its duplicates were spared to prevent data loss.
+    KeeperChanged,
+}
+
+/// Record of a file that was skipped instead of deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFile {
+    pub path: PathBuf,
+    pub reason: SkipReason,
+}
+
 /// Per-group outcome recorded during execution of a [`DeletionPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedGroupReport {
     pub keeper: PathBuf,
     pub removed: Vec<PathBuf>,
+    pub skipped: Vec<SkippedFile>,
 }
 
 /// Summary report returned after executing a [`DeletionPlan`].
@@ -50,6 +68,7 @@ pub struct DeletedGroupReport {
 pub struct ExecutionReport {
     pub groups: Vec<DeletedGroupReport>,
     pub deleted_count: usize,
+    pub skipped_count: usize,
     pub reclaimed_bytes: u64,
 }
 
@@ -89,7 +108,9 @@ fn choose_keeper_index(files: &[FileInfo], policy: KeepPolicy) -> usize {
     }
 }
 
-/// Executes a [`DeletionPlan`], verifying each file's identity before removing it.
+/// Executes a [`DeletionPlan`], re-verifying both the keeper and each target
+/// file before removal. Files whose identity changed (or whose keeper changed)
+/// are skipped and recorded in the returned [`ExecutionReport`].
 pub fn execute_deletion_plan(
     plan: &DeletionPlan,
     observer: &dyn Observer,
@@ -100,18 +121,50 @@ pub fn execute_deletion_plan(
 
     for group in &plan.groups {
         let mut removed = Vec::with_capacity(group.to_delete.len());
+        let mut skipped = Vec::new();
 
-        for file in &group.to_delete {
-            remove_verified_file(file)?;
-            observer.on_event(ScanEvent::FileDeleted(&file.path));
-            removed.push(file.path.clone());
-            report.deleted_count += 1;
-            report.reclaimed_bytes += file.size;
+        for (idx, file) in group.to_delete.iter().enumerate() {
+            if !file_identity_is_preserved(&group.keeper) {
+                for remaining in &group.to_delete[idx..] {
+                    observer.on_event(ScanEvent::FileSkipped {
+                        path: &remaining.path,
+                        reason: SkipReason::KeeperChanged,
+                    });
+                    skipped.push(SkippedFile {
+                        path: remaining.path.clone(),
+                        reason: SkipReason::KeeperChanged,
+                    });
+                    report.skipped_count += 1;
+                }
+                break;
+            }
+
+            match remove_verified_file(file) {
+                Ok(()) => {
+                    observer.on_event(ScanEvent::FileDeleted(&file.path));
+                    removed.push(file.path.clone());
+                    report.deleted_count += 1;
+                    report.reclaimed_bytes += file.size;
+                }
+                Err(DedupError::IdentityChanged { path }) => {
+                    observer.on_event(ScanEvent::FileSkipped {
+                        path: &path,
+                        reason: SkipReason::IdentityChanged,
+                    });
+                    skipped.push(SkippedFile {
+                        path,
+                        reason: SkipReason::IdentityChanged,
+                    });
+                    report.skipped_count += 1;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         report.groups.push(DeletedGroupReport {
             keeper: group.keeper.path.clone(),
             removed,
+            skipped,
         });
     }
 

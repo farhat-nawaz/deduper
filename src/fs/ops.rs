@@ -1,18 +1,29 @@
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 
 use crate::error::{DedupError, DedupResult};
 use crate::fs::FileInfo;
 
-/// Checks whether a file on disk still matches the identity, size, and
-/// modification timestamp recorded when it was discovered.
+/// Checks whether the directory entry on disk (without following symlinks)
+/// is still a regular file with the same identity, size, and modification
+/// timestamp recorded when it was discovered.
 pub fn file_identity_is_preserved(file: &FileInfo) -> bool {
-    let Ok(current) = FileInfo::try_from(file.path.clone()) else {
+    let Ok(metadata) = fs::symlink_metadata(&file.path) else {
         return false;
     };
 
-    file.identity == current.identity
-        && file.size == current.size
-        && file.modified == current.modified
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+
+    file.identity.dev == metadata.dev()
+        && file.identity.ino == metadata.ino()
+        && file.size == metadata.len()
+        && file.modified == modified
 }
 
 /// Verifies that `file` has not changed since discovery, then removes it.
