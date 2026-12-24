@@ -1,4 +1,4 @@
-use deduper::{DeletionPlan, ExecutionReport};
+use deduper::{DeletionPlan, ExecutionReport, SkipReason};
 
 pub fn render_plan(plan: &DeletionPlan) {
     println!();
@@ -35,6 +35,22 @@ pub fn render_execution(report: &ExecutionReport) {
         for path in &group.removed {
             println!("  Removed '{}'", path.display());
         }
+        for skipped in &group.skipped {
+            let reason = match skipped.reason {
+                SkipReason::IdentityChanged => "file changed since discovery",
+                SkipReason::KeeperChanged => "keeper changed or missing since discovery",
+            };
+            println!("  Skipped '{}' ({reason})", skipped.path.display());
+        }
+    }
+
+    if report.skipped_count > 0 {
+        println!(
+            "\nCompleted: {} deleted ({} reclaimed), {} skipped.",
+            report.deleted_count,
+            format_size(report.reclaimed_bytes),
+            report.skipped_count
+        );
     }
 }
 

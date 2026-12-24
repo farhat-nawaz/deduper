@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use blake3::Hash;
 
 use crate::config::ScanConfig;
 use crate::error::DedupResult;
 use crate::events::{Observer, Phase, ScanEvent};
-use crate::fs::{FileInfo, walk::find_files};
+use crate::fs::{FileIdentity, FileInfo, walk::find_files};
 use crate::hash::fingerprint::{Fingerprint, fingerprint_file};
 use crate::hash::hash_file;
 
@@ -44,9 +44,13 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
 }
 
 pub(crate) fn find_candidates(files: Vec<FileInfo>) -> DedupResult<Vec<CandidateGroup>> {
+    let mut seen_identities: HashSet<FileIdentity> = HashSet::with_capacity(files.len());
     let mut fingerprints: HashMap<Fingerprint, Vec<FileInfo>> = HashMap::new();
 
     for file in files {
+        if !seen_identities.insert(file.identity) {
+            continue;
+        }
         let fingerprint = fingerprint_file(&file)?;
         fingerprints.entry(fingerprint).or_default().push(file);
     }
@@ -192,14 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn same_path_listed_twice_is_its_own_group() {
+    fn same_inode_listed_twice_is_deduplicated() {
         let dir = tempdir().unwrap();
         let file = write_file(dir.path(), "only.bin", b"just one file");
         let files = vec![file.clone(), file];
 
         let result = find_candidates(files).unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].files.len(), 2);
+        assert!(result.is_empty());
     }
 
     #[test]

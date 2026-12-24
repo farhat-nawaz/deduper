@@ -35,7 +35,7 @@ pub enum DedupError {
     #[error("{message}")]
     InvalidArgument { message: String },
 
-    #[error("file Identity changed since discovery. Skipping... {path}")]
+    #[error("file identity changed since discovery: `{path}`")]
     IdentityChanged { path: PathBuf },
 
     #[error("failed to delete file `{path}`")]

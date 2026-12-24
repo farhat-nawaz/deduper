@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use blake3::{Hash, Hasher};
 
@@ -42,33 +42,39 @@ pub fn fingerprint_file(file_info: &FileInfo) -> DedupResult<Fingerprint> {
         path: file_info.path.clone(),
         source,
     };
+    let actual_size = file
+        .metadata()
+        .map_err(|source| DedupError::Metadata {
+            path: file_info.path.clone(),
+            source,
+        })?
+        .len();
     let mut hasher = Hasher::new();
 
-    if file_info.size >= SAMPLE_SIZE {
+    let recorded_size = if actual_size >= SAMPLE_SIZE {
         let mut buffer = vec![0; CHUNK_SIZE as usize];
         hasher.update(b"START");
         file.read_exact(&mut buffer).map_err(error)?;
         hasher.update(&buffer);
 
         hasher.update(b"MIDDLE");
-        let middle_chunk = (file_info.size - CHUNK_SIZE) / 2;
+        let middle_chunk = (actual_size - CHUNK_SIZE) / 2;
         file.seek(SeekFrom::Start(middle_chunk)).map_err(error)?;
         file.read_exact(&mut buffer).map_err(error)?;
         hasher.update(&buffer);
 
         hasher.update(b"END");
-        let end_chunk = file_info.size - CHUNK_SIZE;
+        let end_chunk = actual_size - CHUNK_SIZE;
         file.seek(SeekFrom::Start(end_chunk)).map_err(error)?;
         file.read_exact(&mut buffer).map_err(error)?;
         hasher.update(&buffer);
+        actual_size
     } else {
-        let mut buffer = vec![0; file_info.size as usize];
-        file.read_exact(&mut buffer).map_err(error)?;
-        hasher.update(&buffer);
-    }
+        io::copy(&mut file, &mut hasher).map_err(error)?
+    };
 
     Ok(Fingerprint {
-        size: file_info.size,
+        size: recorded_size,
         partial_hash: hasher.finalize(),
     })
 }

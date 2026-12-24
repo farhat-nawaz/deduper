@@ -1,7 +1,8 @@
 #![cfg(feature = "cli")]
 
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use tempfile::tempdir;
 
@@ -44,7 +45,7 @@ fn cli_dry_run_reports_duplicates_without_deleting_files() {
 }
 
 #[test]
-fn cli_delete_removes_duplicate_and_keeps_one_copy() {
+fn cli_delete_with_yes_removes_duplicate_and_keeps_one_copy() {
     let dir = tempdir().unwrap();
     write_file(dir.path(), "copy_1.txt", b"same data here");
     write_file(dir.path(), "copy_2.txt", b"same data here");
@@ -52,7 +53,7 @@ fn cli_delete_removes_duplicate_and_keeps_one_copy() {
 
     let output = deduper_bin()
         .arg(dir.path())
-        .arg("--delete")
+        .args(["--delete", "--yes"])
         .output()
         .unwrap();
     assert!(
@@ -65,6 +66,82 @@ fn cli_delete_removes_duplicate_and_keeps_one_copy() {
         + usize::from(dir.path().join("copy_2.txt").exists());
     assert_eq!(remaining_dups, 1);
     assert!(dir.path().join("unique.txt").exists());
+}
+
+#[test]
+fn cli_delete_without_yes_aborts_when_declined_or_eof() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "copy_1.txt", b"same data here");
+    write_file(dir.path(), "copy_2.txt", b"same data here");
+
+    // Explicit "n"
+    let mut child = deduper_bin()
+        .arg(dir.path())
+        .arg("--delete")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Aborted"));
+    assert!(dir.path().join("copy_1.txt").exists());
+    assert!(dir.path().join("copy_2.txt").exists());
+
+    // Closed stdin (EOF)
+    let output = deduper_bin()
+        .arg(dir.path())
+        .arg("--delete")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(dir.path().join("copy_1.txt").exists());
+    assert!(dir.path().join("copy_2.txt").exists());
+}
+
+#[test]
+fn cli_delete_without_yes_proceeds_when_confirmed() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "copy_1.txt", b"same data here");
+    write_file(dir.path(), "copy_2.txt", b"same data here");
+
+    let mut child = deduper_bin()
+        .arg(dir.path())
+        .arg("--delete")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+
+    let remaining_dups = usize::from(dir.path().join("copy_1.txt").exists())
+        + usize::from(dir.path().join("copy_2.txt").exists());
+    assert_eq!(remaining_dups, 1);
+}
+
+#[test]
+fn cli_skips_empty_files_by_default_and_includes_with_flag() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "empty_1.txt", b"");
+    write_file(dir.path(), "empty_2.txt", b"");
+
+    let default_out = deduper_bin().arg(dir.path()).output().unwrap();
+    assert!(default_out.status.success());
+    assert!(String::from_utf8_lossy(&default_out.stdout).contains("Duplicate Groups:  0"));
+
+    let include_out = deduper_bin()
+        .arg(dir.path())
+        .arg("--include-empty")
+        .output()
+        .unwrap();
+    assert!(include_out.status.success());
+    assert!(String::from_utf8_lossy(&include_out.stdout).contains("Duplicate Groups:  1"));
 }
 
 #[test]

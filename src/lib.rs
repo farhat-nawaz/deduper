@@ -15,8 +15,8 @@ pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
 pub use pipeline::{DuplicateGroup, ScanReport, scan};
 pub use plan::{
-    DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, execute_deletion_plan,
-    plan_deletion,
+    DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, SkipReason, SkippedFile,
+    execute_deletion_plan, plan_deletion,
 };
 
 /// High-level entry point for running duplicate detection, planning, and execution.

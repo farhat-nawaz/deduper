@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::plan::SkipReason;
+
 /// Pipeline phase reported via [`ScanEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -15,6 +17,7 @@ pub enum ScanEvent<'a> {
     PhaseStarted(Phase),
     ProcessingFile(&'a Path),
     FileDeleted(&'a Path),
+    FileSkipped { path: &'a Path, reason: SkipReason },
     PhaseFinished(Phase),
 }
 

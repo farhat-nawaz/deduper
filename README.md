@@ -5,9 +5,9 @@ directory, and it finds files that are byte-for-byte identical — not just
 same name or same size — and either previews what would be removed (default
 dry-run) or deletes the redundant copies to reclaim disk space.
 
-> **Caution:** `--delete` permanently removes duplicate files from disk
-> without an interactive confirmation prompt yet. Always run a dry run
-> (without `--delete`) first to inspect the plan.
+> **Safety:** Runs in dry-run mode by default. Passing `--delete` prompts
+> for interactive confirmation before removing files (use `-y`/`--yes` to
+> skip confirmation in scripts).
 
 ## Features
 
@@ -84,8 +84,10 @@ deduper <ROOT_DIR> [OPTIONS]
 | Flag | Description | Default |
 |---|---|---|
 | `<ROOT_DIR>` | Directory to scan (positional, required) | — |
-| `--delete` | Permanently remove duplicate files | off (dry run) |
+| `--delete` | Permanently remove duplicate files (prompts for confirmation) | off (dry run) |
+| `-y`, `--yes` | Skip confirmation prompt when `--delete` is set | off |
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
+| `--include-empty` | Include 0-byte (empty) files in duplicate detection | off |
 | `--keep <newest\|oldest>` | Which file in a duplicate group to keep | `newest` |
 | `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip | none |
 | `--exclude-dir <a,b,c>` | Comma-separated list of directory names to skip | none |
@@ -174,17 +176,18 @@ fn main() -> deduper::DedupResult<()> {
 
 ## Safety notes
 
-- Nothing is removed from disk unless `--delete` is explicitly passed.
-- Immediately before removing a file, its device/inode identity, size, and
-  modification time are re-checked against what was recorded during the scan.
-  If the file changed mid-run, deletion stops with an error rather than
-  removing stale data.
+- Nothing is removed from disk unless `--delete` is explicitly passed, and
+  interactive confirmation is required unless `-y`/`--yes` is also passed.
+- Immediately before removing each duplicate, both the **keeper** and the
+  target file are re-checked via `symlink_metadata` (`lstat`) against the
+  device/inode identity, size, and modification time recorded during the scan.
+  If a target file changed or was replaced by a symlink, it is skipped; if a
+  group's keeper vanished or changed, all duplicates in that group are spared.
+- Hard links sharing the same `(dev, ino)` are deduplicated before grouping so
+  they are never counted as reclaimable space or unlinked as duplicates.
+- Empty (0-byte) files are skipped by default unless `--include-empty` is passed.
 - Special files (named pipes / FIFOs, sockets, devices) and symbolic links
   are skipped during directory traversal (`file_type().is_file()`).
-- **Known caveats (tracked in [TODO.md](TODO.md)):**
-  - Hard links are not yet collapsed by inode before grouping.
-  - 0-byte files are currently included unless `--min-file-size 1B` is passed.
-  - `--delete` does not yet prompt for interactive confirmation.
 
 ## Roadmap
 

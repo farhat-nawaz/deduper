@@ -1,5 +1,6 @@
 pub mod output;
 pub mod progress;
+pub mod prompt;
 
 use std::path::PathBuf;
 
@@ -16,9 +17,17 @@ pub struct Options {
     #[arg(long)]
     pub delete: bool,
 
+    /// Skip confirmation prompt when deleting duplicates
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
     /// Whether to include hidden files
     #[arg(long)]
     pub include_hidden_files: bool,
+
+    /// Include 0-byte (empty) files in duplicate detection
+    #[arg(long)]
+    pub include_empty: bool,
 
     /// Which file to keep from a duplicate group
     #[arg(long, value_enum, default_value_t = KeepPolicyArg::Newest)]
@@ -62,6 +71,7 @@ impl From<Options> for ScanConfig {
             exclude_extensions: options.exclude_ext.unwrap_or_default(),
             exclude_dirs: options.exclude_dir.unwrap_or_default(),
             include_hidden_files: options.include_hidden_files,
+            include_empty_files: options.include_empty,
             max_file_size: options.max_file_size,
             min_file_size: options.min_file_size,
         };
@@ -88,7 +98,9 @@ mod tests {
         let options = Options {
             root_dir: PathBuf::from("/wherever"),
             delete: true,
+            yes: true,
             include_hidden_files: true,
+            include_empty: true,
             keep: KeepPolicyArg::Oldest,
             exclude_ext: Some(vec!["log".to_string()]),
             exclude_dir: Some(vec!["target".to_string()]),
@@ -102,6 +114,7 @@ mod tests {
         assert_eq!(config.action, Action::Delete);
         assert_eq!(config.keep, KeepPolicy::Oldest);
         assert!(config.filter.include_hidden_files);
+        assert!(config.filter.include_empty_files);
         assert_eq!(config.filter.exclude_extensions, vec!["log"]);
         assert_eq!(config.filter.exclude_dirs, vec!["target"]);
         assert_eq!(config.filter.max_file_size.unwrap().bytes(), 10 * 1_048_576);
@@ -113,7 +126,9 @@ mod tests {
         let options = Options {
             root_dir: PathBuf::from("/wherever"),
             delete: false,
+            yes: false,
             include_hidden_files: false,
+            include_empty: false,
             keep: KeepPolicyArg::Newest,
             exclude_ext: None,
             exclude_dir: None,
@@ -126,6 +141,7 @@ mod tests {
         assert_eq!(config.action, Action::DryRun);
         assert_eq!(config.keep, KeepPolicy::Newest);
         assert!(!config.filter.include_hidden_files);
+        assert!(!config.filter.include_empty_files);
         assert!(config.filter.exclude_extensions.is_empty());
         assert!(config.filter.exclude_dirs.is_empty());
         assert!(config.filter.max_file_size.is_none());
@@ -137,7 +153,9 @@ mod tests {
         let options = Options::try_parse_from(["dedup", "/tmp/scan"]).unwrap();
         assert_eq!(options.root_dir, PathBuf::from("/tmp/scan"));
         assert!(!options.delete);
+        assert!(!options.yes);
         assert!(!options.include_hidden_files);
+        assert!(!options.include_empty);
         assert!(matches!(options.keep, KeepPolicyArg::Newest));
         assert!(options.exclude_ext.is_none());
         assert!(options.exclude_dir.is_none());
@@ -151,7 +169,9 @@ mod tests {
             "dedup",
             "/tmp/scan",
             "--delete",
+            "-y",
             "--include-hidden-files",
+            "--include-empty",
             "--keep",
             "oldest",
             "--exclude-ext",
@@ -167,7 +187,9 @@ mod tests {
 
         assert_eq!(options.root_dir, PathBuf::from("/tmp/scan"));
         assert!(options.delete);
+        assert!(options.yes);
         assert!(options.include_hidden_files);
+        assert!(options.include_empty);
         assert!(matches!(options.keep, KeepPolicyArg::Oldest));
         assert_eq!(options.exclude_ext.unwrap(), vec!["mp4", "iso", "mov"]);
         assert_eq!(options.exclude_dir.unwrap(), vec!["node_modules", "target"]);

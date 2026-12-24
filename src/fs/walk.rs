@@ -65,6 +65,10 @@ fn should_keep(entry: &DirEntry, criteria: &FileFilter) -> bool {
         return false;
     };
 
+    if !criteria.include_empty_files && metadata.len() == 0 {
+        return false;
+    }
+
     if criteria
         .max_file_size
         .is_some_and(|max| metadata.len() > max.bytes())
