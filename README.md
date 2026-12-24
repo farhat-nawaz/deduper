@@ -1,93 +1,90 @@
 # deduper
 
-A fast, content-based file deduplication CLI written in Rust. Point it at a
+A fast, content-based file deduplication CLI and Rust library. Point it at a
 directory, and it finds files that are byte-for-byte identical — not just
-same name or same size — and tells you what it would remove to reclaim the
-space.
+same name or same size — and either previews what would be removed (default
+dry-run) or deletes the redundant copies to reclaim disk space.
 
-> ⚠️ **Project status:** this is an active work in progress. Scanning,
-> fingerprinting, hashing, and reporting are fully implemented. The `--delete`
-> flag is parsed and the deletion *plan* is built and re-verified, but the
-> actual filesystem removal call has not been wired in yet — running with
-> `--delete` today will print what it *would* remove without touching any
-> files. Treat every run as a dry run until this note is removed.
+> **Caution:** `--delete` permanently removes duplicate files from disk
+> without an interactive confirmation prompt yet. Always run a dry run
+> (without `--delete`) first to inspect the plan.
 
 ## Features
 
 - **Content-based, not name-based** — duplicates are found by hashing file
-  contents, so renamed or relocated copies are still caught.
+  contents with BLAKE3, so renamed or relocated copies are still caught.
 - **Two-stage detection** — a cheap sampled fingerprint groups candidates
   first; only files that collide on the cheap check get a full byte-for-byte
-  hash, so you don't pay full I/O cost for every file up front.
+  hash.
 - **Configurable keep policy** — keep the newest or oldest file in each
   duplicate group.
 - **Filtering** — exclude by extension, exclude by directory name, restrict
   by min/max file size, opt in to hidden files.
-- **Safe by design** — dry-run unless `--delete` is passed, and each file's
-  identity is re-verified immediately before removal so a file that changed
-  mid-run is never deleted based on stale information.
+- **Safe by default** — dry-run unless `--delete` is passed, and each target
+  file's device/inode identity, size, and modification time are re-verified
+  immediately before removal so a file that changed mid-run is never deleted
+  based on stale information.
+- **Usable as a CLI or a Rust library** — the core engine has zero CLI
+  dependencies when compiled with `default-features = false`.
 
 ## How it works
 
 ```
 walk directory tree
-      │  (skip hidden / excluded dirs / excluded extensions / out-of-range sizes)
+      │  (skip non-regular files / hidden / excluded dirs / excluded extensions / out-of-range sizes)
       ▼
 fingerprint every remaining file
       │  size + BLAKE3 hash of the first/middle/last 64 KiB
-      │  (whole file if it's smaller than 192 KiB)
+      │  (whole file if smaller than 192 KiB)
       ▼
-group files that share a fingerprint  ── these are *candidates*, not confirmed duplicates
+group files that share a fingerprint  ── candidates, not yet confirmed
       ▼
 fully hash every file in a candidate group (BLAKE3, entire contents)
       ▼
-group files that share a full hash  ── these are *confirmed* duplicates
+group files that share a full hash  ── confirmed duplicates
       ▼
 pick a "keeper" per group (newest or oldest)
       ▼
-report the plan  →  (optionally, in future) delete everything else
+report the plan  →  (with --delete) verify identity & remove duplicates
 ```
 
 The fingerprint is intentionally cheap: for large files it only reads
-192 KiB total instead of the whole file, so it's fast at ruling out files
-that clearly aren't duplicates. Because it's a sample rather than the full
-content, it can theoretically produce false-positive candidates — two large
-files that happen to agree on their sampled regions but differ elsewhere —
-which is exactly why the second, full-hash stage exists before anything is
-ever reported as a true duplicate.
+192 KiB total instead of the whole file, quickly ruling out non-duplicates.
+Because sampled regions can theoretically collide on two files that differ in
+the unsampled gaps, the second full-hash stage always confirms exact content
+equality before anything is reported or deleted.
 
 ## Requirements
 
-- **Rust 1.82+** (uses `Option::is_none_or`, stabilized in that release)
-- **Unix-like OS** (Linux, macOS, BSD). File identity is tracked via device +
-  inode numbers, which isn't available in the same form on Windows — the
-  crate will refuse to compile there for now.
+- **Rust 1.85+** (uses Rust edition 2024)
+- **Unix-like OS** (Linux, macOS, BSD). File identity is currently tracked via
+  device + inode numbers; Windows support is on the roadmap.
 
 ## Installation
 
 ```bash
-git clone https://github.com/farhat-nawaz/deduper/pull/1
+git clone https://github.com/farhat-nawaz/deduper.git
 cd deduper
 cargo build --release
 ```
 
-The compiled binary will be at `target/release/dedup`. You can also install
+The compiled binary will be at `target/release/deduper`. You can also install
 it onto your `$PATH`:
 
 ```bash
 cargo install --path .
 ```
 
-## Usage
+## CLI Usage
 
 ```
-dedup <ROOT_DIR> [OPTIONS]
+deduper <ROOT_DIR> [OPTIONS]
 ```
 
 | Flag | Description | Default |
 |---|---|---|
 | `<ROOT_DIR>` | Directory to scan (positional, required) | — |
-| `--delete` | Actually remove duplicates (see status note above) | off (dry run) |
+| `--delete` | Permanently remove duplicate files | off (dry run) |
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
 | `--keep <newest\|oldest>` | Which file in a duplicate group to keep | `newest` |
 | `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip | none |
@@ -103,16 +100,19 @@ numbers like `500` are rejected. Examples: `500MB`, `2GiB`, `100kb`.
 
 ```bash
 # Dry run: scan ~/Downloads, prefer keeping the oldest copy in each group
-dedup ~/Downloads --keep oldest
+deduper ~/Downloads --keep oldest
 
 # Skip common build/VCS directories
-dedup ~/projects --exclude-dir node_modules,target,.git
+deduper ~/projects --exclude-dir node_modules,target,.git
 
 # Only look at files between 1 MB and 2 GB, including hidden files
-dedup ~/backups --include-hidden-files --min-file-size 1MB --max-file-size 2GB
+deduper ~/backups --include-hidden-files --min-file-size 1MB --max-file-size 2GB
 
 # Ignore video files and disk images entirely
-dedup ~/media --exclude-ext mp4,iso
+deduper ~/media --exclude-ext mp4,iso
+
+# Delete duplicates after reviewing a dry run
+deduper ~/Downloads --delete
 ```
 
 ### Sample output
@@ -137,55 +137,98 @@ SUMMARY:
   Reclaimable Space: 10.50 MiB
 ```
 
+## Using as a Library
+
+Disable default features to depend on the core engine without pulling in CLI
+dependencies (`clap`, `anyhow`):
+
+```toml
+[dependencies]
+deduper = { path = ".", default-features = false }
+```
+
+```rust
+use deduper::{Action, Deduper, FileFilter, KeepPolicy, ScanConfig};
+
+fn main() -> deduper::DedupResult<()> {
+    let config = ScanConfig::new("/path/to/scan")
+        .with_filter(FileFilter {
+            exclude_dirs: vec!["node_modules".into(), "target".into()],
+            ..FileFilter::default()
+        })
+        .with_keep_policy(KeepPolicy::Oldest)
+        .with_action(Action::DryRun);
+
+    let deduper = Deduper::new(config);
+    let report = deduper.scan()?;
+    let plan = deduper.plan(report);
+
+    println!(
+        "{} duplicate group(s), {} reclaimable byte(s)",
+        plan.groups.len(),
+        plan.total_reclaimable_bytes()
+    );
+    Ok(())
+}
+```
+
 ## Safety notes
 
-- Nothing is removed from disk unless `--delete` is passed (and, currently,
-  not even then — see the status note).
+- Nothing is removed from disk unless `--delete` is explicitly passed.
 - Immediately before removing a file, its device/inode identity, size, and
-  modification time are re-checked against what was recorded during the
-  scan. If anything has changed — the file was edited, replaced, or moved —
-  deletion is aborted rather than proceeding on stale information.
-- Named pipes (FIFOs) and other special files are not filtered out before
-  fingerprinting; pointing the scanner at one may hang rather than error.
-  Avoid scanning directories known to contain them until this is addressed.
-- Symbolic links are currently skipped entirely during the directory walk —
-  they're neither followed nor reported as duplicates.
+  modification time are re-checked against what was recorded during the scan.
+  If the file changed mid-run, deletion stops with an error rather than
+  removing stale data.
+- Special files (named pipes / FIFOs, sockets, devices) and symbolic links
+  are skipped during directory traversal (`file_type().is_file()`).
+- **Known caveats (tracked in [TODO.md](TODO.md)):**
+  - Hard links are not yet collapsed by inode before grouping.
+  - 0-byte files are currently included unless `--min-file-size 1B` is passed.
+  - `--delete` does not yet prompt for interactive confirmation.
 
-## Known limitations / roadmap
+## Roadmap
 
-- [ ] Actual file deletion (`fs::remove_file`) is not yet wired up —
-      `--delete` currently only plans and reports.
-- [ ] Symlinks are not followed (`--follow-symlinks`).
-- [ ] No confirmation prompt before deletion (`-y`/`--yes` to skip it).
-- [ ] Additional keep policies: shortest path, longest path.
+See [TODO.md](TODO.md) for the full list of planned safety fixes,
+performance improvements, and upcoming features/flags.
 
 ## Development
 
 ```bash
-# run the fast test suite
+# run the fast test suite (unit + integration + CLI tests)
 cargo test
+
+# verify the library builds and passes tests without CLI dependencies
+cargo test --no-default-features
 
 # include slow/ignored tests (multi-gigabyte files, timing-sensitive races)
 cargo test -- --ignored
+
+# lint and formatting checks (same as CI)
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 ```
 
-### Module layout
+### Architecture & Module Layout
 
-| File | Responsibility |
+| Path | Responsibility |
 |---|---|
-| `main.rs` | Entry point; Unix-only guard; wires CLI parsing to `dedup::run`. |
-| `cli.rs` | Argument definitions (`clap`) and the `FileSize` unit parser. |
-| `files.rs` | Directory walking, filtering, and `FileInfo`/identity tracking. |
-| `fingerprint.rs` | Cheap sampled BLAKE3 fingerprint used as a candidate key. |
-| `duplicates.rs` | Groups candidates by fingerprint, then confirms with a full hash. |
-| `dedup.rs` | Orchestration, deletion planning, reporting, and (eventually) execution. |
-| `error.rs` | The crate's error type (`thiserror`), one variant per failure mode. |
+| `src/lib.rs` | Public library facade (`Deduper`) and re-exports; Unix-only guard. |
+| `src/config.rs` | Domain config types (`ScanConfig`, `FileFilter`, `KeepPolicy`, `Action`, `FileSize`). |
+| `src/error.rs` | Typed `DedupError` (`thiserror`) and `DedupResult<T>`. |
+| `src/events.rs` | Structured `Observer` trait, `Phase`, `ScanEvent`, and `NoopObserver`. |
+| `src/fs/` | `FileInfo`/`FileIdentity` (`mod.rs`), directory walking/filtering (`walk.rs`), verified file ops (`ops.rs`). |
+| `src/hash/` | Full BLAKE3 hashing (`mod.rs`) and sampled fingerprinting (`fingerprint.rs`). |
+| `src/pipeline.rs` | Owned-value detection pipeline (`find_candidates` → `find_duplicates` → `ScanReport`). |
+| `src/plan.rs` | Keeper selection, `DeletionPlan`, and `execute_deletion_plan` → `ExecutionReport`. |
+| `src/main.rs` & `src/cli/` | Thin CLI binary (`clap` args, TTY-aware `stderr` progress observer, human report rendering). |
+| `tests/` | Black-box integration tests (`walk.rs`, `hash.rs`, `deduper.rs`, `cli.rs`). |
 
 ### Built with
 
-[`clap`](https://crates.io/crates/clap) · [`walkdir`](https://crates.io/crates/walkdir) ·
-[`blake3`](https://crates.io/crates/blake3) · [`thiserror`](https://crates.io/crates/thiserror) ·
-[`anyhow`](https://crates.io/crates/anyhow) · [`tempfile`](https://crates.io/crates/tempfile) (dev-dependency)
+[`blake3`](https://crates.io/crates/blake3) · [`walkdir`](https://crates.io/crates/walkdir) ·
+[`thiserror`](https://crates.io/crates/thiserror) · [`clap`](https://crates.io/crates/clap) (optional `cli` feature) ·
+[`anyhow`](https://crates.io/crates/anyhow) (optional `cli` feature) ·
+[`tempfile`](https://crates.io/crates/tempfile) (dev-dependency)
 
 ## Contributing
 
@@ -194,6 +237,4 @@ would have caught it is the fastest way to get a review turned around.
 
 ## License
 
-_No license has been added yet — until one is, all rights are reserved by
-default. Add a `LICENSE` file (MIT or Apache-2.0 are the common choices for
-Rust CLI tools) before treating this as open source._
+Licensed under the [MIT License](LICENSE).

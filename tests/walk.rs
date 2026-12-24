@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use deduper::config::FileFilter;
 use deduper::error::DedupError;
+use deduper::fs::FileInfo;
 use deduper::fs::ops::{file_identity_is_preserved, remove_verified_file};
 use deduper::fs::walk::find_files;
-use deduper::fs::FileInfo;
 use tempfile::tempdir;
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {

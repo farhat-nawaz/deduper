@@ -131,4 +131,54 @@ mod tests {
         assert!(config.filter.max_file_size.is_none());
         assert!(config.filter.min_file_size.is_none());
     }
+
+    #[test]
+    fn parses_minimal_required_cli_args() {
+        let options = Options::try_parse_from(["dedup", "/tmp/scan"]).unwrap();
+        assert_eq!(options.root_dir, PathBuf::from("/tmp/scan"));
+        assert!(!options.delete);
+        assert!(!options.include_hidden_files);
+        assert!(matches!(options.keep, KeepPolicyArg::Newest));
+        assert!(options.exclude_ext.is_none());
+        assert!(options.exclude_dir.is_none());
+        assert!(options.min_file_size.is_none());
+        assert!(options.max_file_size.is_none());
+    }
+
+    #[test]
+    fn parses_all_cli_flags_and_comma_delimited_lists() {
+        let options = Options::try_parse_from([
+            "dedup",
+            "/tmp/scan",
+            "--delete",
+            "--include-hidden-files",
+            "--keep",
+            "oldest",
+            "--exclude-ext",
+            "mp4,iso,mov",
+            "--exclude-dir",
+            "node_modules,target",
+            "--min-file-size",
+            "1KB",
+            "--max-file-size",
+            "50MB",
+        ])
+        .unwrap();
+
+        assert_eq!(options.root_dir, PathBuf::from("/tmp/scan"));
+        assert!(options.delete);
+        assert!(options.include_hidden_files);
+        assert!(matches!(options.keep, KeepPolicyArg::Oldest));
+        assert_eq!(options.exclude_ext.unwrap(), vec!["mp4", "iso", "mov"]);
+        assert_eq!(options.exclude_dir.unwrap(), vec!["node_modules", "target"]);
+        assert_eq!(options.min_file_size.unwrap().bytes(), 1024);
+        assert_eq!(options.max_file_size.unwrap().bytes(), 50 * 1_048_576);
+    }
+
+    #[test]
+    fn rejects_missing_root_dir_and_invalid_flag_values() {
+        assert!(Options::try_parse_from(["dedup"]).is_err());
+        assert!(Options::try_parse_from(["dedup", "/tmp", "--keep", "random"]).is_err());
+        assert!(Options::try_parse_from(["dedup", "/tmp", "--min-file-size", "500"]).is_err());
+    }
 }

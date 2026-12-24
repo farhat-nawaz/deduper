@@ -37,8 +37,9 @@ impl Observer for TerminalObserver {
                 let _ = write!(stderr, "\r\x1b[2K");
                 let _ = stderr.flush();
             }
-            ScanEvent::PhaseStarted(_) | ScanEvent::FileDeleted(_) | ScanEvent::PhaseFinished(_) => {
-            }
+            ScanEvent::PhaseStarted(_)
+            | ScanEvent::FileDeleted(_)
+            | ScanEvent::PhaseFinished(_) => {}
         }
     }
 }

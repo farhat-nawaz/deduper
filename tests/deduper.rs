@@ -39,7 +39,10 @@ fn parses_supported_file_size_units() {
     assert_eq!("2KiB".parse::<FileSize>().unwrap().bytes(), 2048);
     assert_eq!("1mb".parse::<FileSize>().unwrap().bytes(), 1_048_576);
     assert_eq!("1MiB".parse::<FileSize>().unwrap().bytes(), 1_048_576);
-    assert_eq!("2GB".parse::<FileSize>().unwrap().bytes(), 2 * 1_073_741_824);
+    assert_eq!(
+        "2GB".parse::<FileSize>().unwrap().bytes(),
+        2 * 1_073_741_824
+    );
     assert_eq!("1gib".parse::<FileSize>().unwrap().bytes(), 1_073_741_824);
 }
 
@@ -183,5 +186,8 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
     );
 
     assert!(unique.path.exists());
-    assert_eq!(usize::from(a.path.exists()) + usize::from(b.path.exists()), 1);
+    assert_eq!(
+        usize::from(a.path.exists()) + usize::from(b.path.exists()),
+        1
+    );
 }

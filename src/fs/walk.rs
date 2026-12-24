@@ -43,7 +43,10 @@ fn should_descend(entry: &DirEntry, criteria: &FileFilter) -> bool {
     }
 
     let dir_name = entry.file_name().to_string_lossy();
-    !criteria.exclude_dirs.iter().any(|dir| dir == dir_name.as_ref())
+    !criteria
+        .exclude_dirs
+        .iter()
+        .any(|dir| dir == dir_name.as_ref())
 }
 
 fn should_keep(entry: &DirEntry, criteria: &FileFilter) -> bool {

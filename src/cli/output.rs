@@ -51,3 +51,24 @@ pub fn format_size(bytes: u64) -> String {
 
     format!("{:.2} {}", size, UNITS[unit])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sizes_across_binary_units() {
+        assert_eq!(format_size(0), "0.00 B");
+        assert_eq!(format_size(512), "512.00 B");
+        assert_eq!(format_size(1024), "1.00 KiB");
+        assert_eq!(format_size(1536), "1.50 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_size(1024 * 1024 * 1024), "1.00 GiB");
+        assert_eq!(format_size(1024_u64.pow(4)), "1.00 TiB");
+    }
+
+    #[test]
+    fn caps_unit_scaling_at_tib() {
+        assert_eq!(format_size(2 * 1024_u64.pow(5)), "2048.00 TiB");
+    }
+}
