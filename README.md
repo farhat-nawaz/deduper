@@ -125,6 +125,18 @@ deduper <PATH>... [OPTIONS]
 | `--min-file-size <SIZE>` | Skip files smaller than `SIZE` | none |
 | `-j`, `--threads <N>` | Worker threads for hashing | CPU core count |
 | `--strict` / `--fail-fast` | Abort on the first non-fatal I/O or permission error | off (warn & continue) |
+| `--format <FMT>` | Output format: `human`, `json`, `jsonl`, `csv`, `paths`, `null` | `human` |
+| `-0`, `--null` | Shorthand for `--format null` (NUL-delimited duplicate paths for `xargs -0`) | off |
+| `--sort <KEY>` | Sort duplicate groups by `reclaimable`, `size`, `count`, `path`, or `mtime` | `reclaimable` |
+| `--reverse` | Reverse duplicate group sort order | off |
+| `--top <N>` | Show only the top `N` duplicate groups after sorting | all |
+| `--summary-only` | Print aggregate summary without per-group listings | off |
+| `-q`, `--quiet` | Suppress human output, live progress, and warnings | off |
+| `-v`, `--verbose` | Print per-stage timing and candidate counts to `stderr` | off |
+| `--no-progress` | Disable live progress output on `stderr` | off |
+| `--color <WHEN>` | ANSI color mode: `auto`, `always`, `never` (respects `NO_COLOR`) | `auto` |
+| `--si` / `--bytes` | Display sizes in decimal SI units (`KB`/`MB`) or exact raw bytes | binary (`KiB`/`MiB`) |
+| `--check` / `--exit-code` | Exit with status code `2` when duplicates are found (CI mode) | off |
 | `-V`, `--version` | Print version information | — |
 
 **Size format:** a number (integers or decimals like `1.5MB`) followed by a

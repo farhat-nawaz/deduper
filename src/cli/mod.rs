@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use deduper::{
     Action, DedupError, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, PathPattern,
-    ScanConfig, TimeSpec,
+    ScanConfig, SortBy, TimeSpec,
+};
+
+use crate::cli::output::{
+    ColorChoice, OutputFormat, OutputOptions, SizeUnitMode, resolve_stdout_color,
 };
 
 #[derive(Parser, Debug)]
@@ -77,6 +81,58 @@ pub struct Options {
     /// Perform full byte-for-byte comparison after hash matches (paranoid mode)
     #[arg(long)]
     pub verify_bytes: bool,
+
+    /// Output format
+    #[arg(long, value_enum, conflicts_with = "null_output")]
+    pub format: Option<OutputFormatArg>,
+
+    /// Shorthand for `--format null` (NUL-delimited duplicate paths for `xargs -0`)
+    #[arg(short = '0', long = "null", conflicts_with = "format")]
+    pub null_output: bool,
+
+    /// Sort order for duplicate groups
+    #[arg(long, value_enum, default_value_t = SortByArg::Reclaimable)]
+    pub sort: SortByArg,
+
+    /// Reverse the sort order of duplicate groups
+    #[arg(long)]
+    pub reverse: bool,
+
+    /// Show only the top N duplicate groups after sorting
+    #[arg(long, value_name = "N")]
+    pub top: Option<usize>,
+
+    /// Print only aggregate summary without per-group listings
+    #[arg(long)]
+    pub summary_only: bool,
+
+    /// Suppress non-essential output, progress, and warnings
+    #[arg(short = 'q', long, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    /// Print per-stage timing and candidate statistics to stderr
+    #[arg(short = 'v', long, conflicts_with = "quiet")]
+    pub verbose: bool,
+
+    /// Disable live progress output on stderr
+    #[arg(long)]
+    pub no_progress: bool,
+
+    /// When to emit ANSI color codes (respects NO_COLOR in `auto` mode)
+    #[arg(long, value_enum, default_value_t = ColorChoiceArg::Auto)]
+    pub color: ColorChoiceArg,
+
+    /// Display sizes using decimal SI units (KB/MB/GB, powers of 1000)
+    #[arg(long, conflicts_with = "bytes")]
+    pub si: bool,
+
+    /// Display exact raw byte counts instead of scaled units
+    #[arg(long, conflicts_with = "si")]
+    pub bytes: bool,
+
+    /// Exit with status code 2 when duplicates are found (useful in CI)
+    #[arg(long, alias = "exit-code")]
+    pub check: bool,
 
     /// Whether to include hidden files
     #[arg(long)]
@@ -211,6 +267,92 @@ impl Options {
             Action::Reflink
         } else {
             Action::DryRun
+        }
+    }
+
+    pub fn output_options(&self) -> OutputOptions {
+        let format = if self.null_output {
+            OutputFormat::Null
+        } else {
+            self.format.map(Into::into).unwrap_or(OutputFormat::Human)
+        };
+        let unit_mode = if self.bytes {
+            SizeUnitMode::Bytes
+        } else if self.si {
+            SizeUnitMode::Si
+        } else {
+            SizeUnitMode::Binary
+        };
+        let use_color = resolve_stdout_color(self.color.into());
+
+        OutputOptions {
+            format,
+            unit_mode,
+            summary_only: self.summary_only,
+            quiet: self.quiet,
+            verbose: self.verbose,
+            use_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormatArg {
+    Human,
+    Json,
+    Jsonl,
+    Csv,
+    Paths,
+    Null,
+}
+
+impl From<OutputFormatArg> for OutputFormat {
+    fn from(value: OutputFormatArg) -> Self {
+        match value {
+            OutputFormatArg::Human => OutputFormat::Human,
+            OutputFormatArg::Json => OutputFormat::Json,
+            OutputFormatArg::Jsonl => OutputFormat::Jsonl,
+            OutputFormatArg::Csv => OutputFormat::Csv,
+            OutputFormatArg::Paths => OutputFormat::Paths,
+            OutputFormatArg::Null => OutputFormat::Null,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SortByArg {
+    Reclaimable,
+    Size,
+    Count,
+    Path,
+    Mtime,
+}
+
+impl From<SortByArg> for SortBy {
+    fn from(value: SortByArg) -> Self {
+        match value {
+            SortByArg::Reclaimable => SortBy::Reclaimable,
+            SortByArg::Size => SortBy::Size,
+            SortByArg::Count => SortBy::Count,
+            SortByArg::Path => SortBy::Path,
+            SortByArg::Mtime => SortBy::Mtime,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorChoiceArg {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ColorChoiceArg> for ColorChoice {
+    fn from(value: ColorChoiceArg) -> Self {
+        match value {
+            ColorChoiceArg::Auto => ColorChoice::Auto,
+            ColorChoiceArg::Always => ColorChoice::Always,
+            ColorChoiceArg::Never => ColorChoice::Never,
         }
     }
 }
@@ -450,6 +592,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_output_sorting_verbosity_and_exit_code_flags() {
+        let opts = Options::try_parse_from([
+            "deduper",
+            "/tmp",
+            "--format",
+            "json",
+            "--sort",
+            "count",
+            "--reverse",
+            "--top",
+            "5",
+            "--summary-only",
+            "-v",
+            "--no-progress",
+            "--color",
+            "always",
+            "--si",
+            "--exit-code",
+        ])
+        .unwrap();
+
+        let out = opts.output_options();
+        assert_eq!(out.format, OutputFormat::Json);
+        assert_eq!(out.unit_mode, SizeUnitMode::Si);
+        assert!(out.summary_only);
+        assert!(out.verbose);
+        assert!(!out.quiet);
+        assert!(out.use_color);
+        assert_eq!(SortBy::from(opts.sort), SortBy::Count);
+        assert!(opts.reverse);
+        assert_eq!(opts.top, Some(5));
+        assert!(opts.no_progress);
+        assert!(opts.check);
+
+        // `-0` selects Null format
+        let null_opts = Options::try_parse_from(["deduper", "/tmp", "-0", "--bytes"]).unwrap();
+        assert_eq!(null_opts.output_options().format, OutputFormat::Null);
+        assert_eq!(null_opts.output_options().unit_mode, SizeUnitMode::Bytes);
+
+        // Conflicts enforced
+        assert!(Options::try_parse_from(["deduper", "/tmp", "-q", "-v"]).is_err());
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--si", "--bytes"]).is_err());
+        assert!(Options::try_parse_from(["deduper", "/tmp", "-0", "--format", "csv"]).is_err());
+    }
+
+    #[test]
     fn options_with_no_optional_filters_map_to_defaults() {
         let options = Options::try_parse_from(["deduper", "/wherever"]).unwrap();
         let config: ScanConfig = options.try_into().unwrap();
@@ -516,7 +704,6 @@ mod tests {
         assert!(Options::try_parse_from(["deduper", "--apply-plan", "plan.json"]).is_ok());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--apply-plan", "plan.json"]).is_err());
 
-        // --respect-gitignore / --no-ignore override each other cleanly
         let opts =
             Options::try_parse_from(["deduper", "/tmp", "--respect-gitignore", "--no-ignore"])
                 .unwrap();

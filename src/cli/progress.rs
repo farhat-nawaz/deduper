@@ -5,14 +5,19 @@ use deduper::{Observer, Phase, ScanEvent};
 
 /// Terminal progress and warning reporter writing live updates to `stderr`.
 pub struct TerminalObserver {
+    show_progress: bool,
+    show_warnings: bool,
     is_tty: bool,
     phase: Mutex<Option<Phase>>,
 }
 
 impl TerminalObserver {
-    pub fn new() -> Self {
+    pub fn new(no_progress: bool, quiet: bool) -> Self {
+        let is_tty = std::io::stderr().is_terminal();
         Self {
-            is_tty: std::io::stderr().is_terminal(),
+            show_progress: !no_progress && !quiet && is_tty,
+            show_warnings: !quiet,
+            is_tty,
             phase: Mutex::new(None),
         }
     }
@@ -31,7 +36,7 @@ impl TerminalObserver {
 
 impl Default for TerminalObserver {
     fn default() -> Self {
-        Self::new()
+        Self::new(false, false)
     }
 }
 
@@ -44,7 +49,7 @@ impl Observer for TerminalObserver {
                 }
             }
             ScanEvent::ProcessingFile(path) => {
-                if !self.is_tty {
+                if !self.show_progress {
                     return;
                 }
                 let phase = self.phase.lock().ok().and_then(|guard| *guard);
@@ -54,15 +59,18 @@ impl Observer for TerminalObserver {
                 let _ = stderr.flush();
             }
             ScanEvent::Warning(warning) => {
+                if !self.show_warnings {
+                    return;
+                }
                 let mut stderr = std::io::stderr().lock();
-                if self.is_tty {
+                if self.show_progress && self.is_tty {
                     let _ = write!(stderr, "\r\x1b[2K");
                 }
                 let _ = writeln!(stderr, "warning: {warning}");
                 let _ = stderr.flush();
             }
             ScanEvent::PhaseFinished(Phase::FullHash | Phase::VerifyBytes | Phase::Execute) => {
-                if !self.is_tty {
+                if !self.show_progress {
                     return;
                 }
                 let mut stderr = std::io::stderr().lock();

@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime};
 use deduper::{
     Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DirMatchScope, DuplicateGroup,
     FileFilter, FileIdentity, FileInfo, FileSize, KeepPolicy, KeepStrategy, NoopObserver,
-    PathPattern, Phase, PlanManifest, ScanConfig, ScanEvent, SkipReason, execute_deletion_plan,
-    execute_plan, parse_time_spec, plan_deletion, plan_deletion_with_strategy,
+    PathPattern, Phase, PlanManifest, ScanConfig, ScanEvent, SkipReason, SortBy,
+    execute_deletion_plan, execute_plan, parse_time_spec, plan_deletion,
+    plan_deletion_with_strategy,
 };
 use tempfile::tempdir;
 
@@ -1089,4 +1090,89 @@ fn prefer_keep_pattern_takes_precedence_over_prefer_delete_pattern() {
     );
 
     assert_eq!(plan.groups[0].keeper.path, both.path);
+}
+
+// ====================================================================
+// 6. Plan sorting, top-N truncation, and ScanStats
+// ====================================================================
+
+#[test]
+fn deletion_plan_sort_supports_all_sort_criteria_reverse_and_truncate_top() {
+    // Group A: size 100, 3 duplicates (reclaimable = 300), mtime = 1000, path = "/m/a.bin"
+    let ga = DeletionGroup {
+        keeper: fake_file("/m/a.bin", 100, 1_000, 1),
+        to_delete: vec![
+            fake_file("/m/a1.bin", 100, 1_000, 2),
+            fake_file("/m/a2.bin", 100, 1_000, 3),
+            fake_file("/m/a3.bin", 100, 1_000, 4),
+        ],
+    };
+    // Group B: size 500, 1 duplicate (reclaimable = 500), mtime = 3000, path = "/z/b.bin"
+    let gb = DeletionGroup {
+        keeper: fake_file("/z/b.bin", 500, 3_000, 5),
+        to_delete: vec![fake_file("/z/b1.bin", 500, 3_000, 6)],
+    };
+    // Group C: size 200, 2 duplicates (reclaimable = 400), mtime = 2000, path = "/a/c.bin"
+    let gc = DeletionGroup {
+        keeper: fake_file("/a/c.bin", 200, 2_000, 7),
+        to_delete: vec![
+            fake_file("/a/c1.bin", 200, 2_000, 8),
+            fake_file("/a/c2.bin", 200, 2_000, 9),
+        ],
+    };
+
+    let mut plan = DeletionPlan {
+        groups: vec![ga, gb, gc],
+    };
+    fn keepers(p: &DeletionPlan) -> Vec<&str> {
+        p.groups
+            .iter()
+            .map(|g| g.keeper.path.to_str().unwrap())
+            .collect()
+    }
+
+    plan.sort(SortBy::Reclaimable, false);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/a/c.bin", "/m/a.bin"]);
+    plan.sort(SortBy::Reclaimable, true);
+    assert_eq!(keepers(&plan), vec!["/m/a.bin", "/a/c.bin", "/z/b.bin"]);
+
+    plan.sort(SortBy::Size, false);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/a/c.bin", "/m/a.bin"]);
+    plan.sort(SortBy::Size, true);
+    assert_eq!(keepers(&plan), vec!["/m/a.bin", "/a/c.bin", "/z/b.bin"]);
+
+    plan.sort(SortBy::Count, false);
+    assert_eq!(keepers(&plan), vec!["/m/a.bin", "/a/c.bin", "/z/b.bin"]);
+    plan.sort(SortBy::Count, true);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/a/c.bin", "/m/a.bin"]);
+
+    plan.sort(SortBy::Path, false);
+    assert_eq!(keepers(&plan), vec!["/a/c.bin", "/m/a.bin", "/z/b.bin"]);
+    plan.sort(SortBy::Path, true);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/m/a.bin", "/a/c.bin"]);
+
+    plan.sort(SortBy::Mtime, false);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/a/c.bin", "/m/a.bin"]);
+    plan.sort(SortBy::Mtime, true);
+    assert_eq!(keepers(&plan), vec!["/m/a.bin", "/a/c.bin", "/z/b.bin"]);
+
+    plan.sort(SortBy::Reclaimable, false);
+    plan.truncate_top(2);
+    assert_eq!(keepers(&plan), vec!["/z/b.bin", "/a/c.bin"]);
+    plan.truncate_top(0);
+    assert!(plan.groups.is_empty());
+}
+
+#[test]
+fn scan_report_populates_stage_candidate_counts_in_stats() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "unique_1.bin", b"u");
+    write_file(dir.path(), "unique_2.bin", b"uniq");
+    write_file(dir.path(), "dup_a.bin", b"same_content");
+    write_file(dir.path(), "dup_b.bin", b"same_content");
+
+    let report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+    assert_eq!(report.stats.discovered_files, 4);
+    assert_eq!(report.stats.size_candidates, 2);
+    assert_eq!(report.stats.fingerprint_candidates, 2);
 }

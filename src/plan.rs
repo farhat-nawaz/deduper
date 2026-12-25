@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Action, KeepPolicy, KeepStrategy};
+use crate::config::{Action, KeepPolicy, KeepStrategy, SortBy};
 use crate::error::{DedupError, DedupResult};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::FileInfo;
@@ -48,6 +48,29 @@ impl DeletionPlan {
             .iter()
             .map(DeletionGroup::reclaimable_size)
             .sum()
+    }
+
+    /// Re-orders duplicate groups according to `sort_by` and `reverse` with
+    /// deterministic secondary tie-breaking by keeper path.
+    pub fn sort(&mut self, sort_by: SortBy, reverse: bool) {
+        self.groups.sort_by(|a, b| {
+            let primary = match sort_by {
+                SortBy::Reclaimable => {
+                    Reverse(a.reclaimable_size()).cmp(&Reverse(b.reclaimable_size()))
+                }
+                SortBy::Size => Reverse(a.keeper.size).cmp(&Reverse(b.keeper.size)),
+                SortBy::Count => Reverse(a.to_delete.len()).cmp(&Reverse(b.to_delete.len())),
+                SortBy::Path => a.keeper.path.cmp(&b.keeper.path),
+                SortBy::Mtime => Reverse(a.keeper.modified).cmp(&Reverse(b.keeper.modified)),
+            };
+            let primary = if reverse { primary.reverse() } else { primary };
+            primary.then_with(|| a.keeper.path.cmp(&b.keeper.path))
+        });
+    }
+
+    /// Retains at most the first `top` groups in the plan.
+    pub fn truncate_top(&mut self, top: usize) {
+        self.groups.truncate(top);
     }
 
     /// Serializes this plan along with its scan `roots` into a JSON manifest file.

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use blake3::Hash;
 
@@ -33,12 +34,26 @@ pub struct HardlinkGroup {
     pub paths: Vec<PathBuf>,
 }
 
+/// Aggregate file counts and per-stage timings collected during a scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub discovered_files: usize,
+    pub size_candidates: usize,
+    pub fingerprint_candidates: usize,
+    pub discover_duration: Duration,
+    pub fingerprint_duration: Duration,
+    pub full_hash_duration: Duration,
+    pub verify_bytes_duration: Duration,
+    pub total_duration: Duration,
+}
+
 /// Result of running the read-only duplicate detection pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub groups: Vec<DuplicateGroup>,
     pub hardlinks: Vec<HardlinkGroup>,
     pub warnings: Vec<ScanWarning>,
+    pub stats: ScanStats,
 }
 
 /// Executes the full read-only detection pipeline: discovery, size bucketing,
@@ -46,9 +61,12 @@ pub struct ScanReport {
 pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanReport> {
     config.validate()?;
 
+    let total_start = Instant::now();
     let threads = config.effective_threads();
     let mut warnings = Vec::new();
+    let mut stats = ScanStats::default();
 
+    let discover_start = Instant::now();
     observer.on_event(ScanEvent::PhaseStarted(Phase::Discover));
     let mut files = Vec::new();
 
@@ -94,22 +112,33 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
         }
         files.extend(root_files);
     }
+    stats.discovered_files = files.len();
+    stats.discover_duration = discover_start.elapsed();
     observer.on_event(ScanEvent::PhaseFinished(Phase::Discover));
 
+    let fp_start = Instant::now();
     let mut hardlinks = Vec::new();
     observer.on_event(ScanEvent::PhaseStarted(Phase::Fingerprint));
-    let candidates = find_candidates_with_options(
+    let same_size_files = filter_same_size_candidates(
         files,
+        config.same_name,
+        config.report_hardlinks,
+        &mut hardlinks,
+    );
+    stats.size_candidates = same_size_files.len();
+    let candidates = fingerprint_candidates_with_options(
+        same_size_files,
         threads,
         config.strict,
         config.same_name,
-        config.report_hardlinks,
         observer,
-        &mut hardlinks,
         &mut warnings,
     )?;
+    stats.fingerprint_candidates = candidates.iter().map(|c| c.files.len()).sum();
+    stats.fingerprint_duration = fp_start.elapsed();
     observer.on_event(ScanEvent::PhaseFinished(Phase::Fingerprint));
 
+    let hash_start = Instant::now();
     observer.on_event(ScanEvent::PhaseStarted(Phase::FullHash));
     let mut groups = find_duplicates_with_options(
         candidates,
@@ -119,20 +148,25 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
         config.same_name,
         &mut warnings,
     )?;
+    stats.full_hash_duration = hash_start.elapsed();
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
 
     if config.verify_bytes && !groups.is_empty() {
+        let verify_start = Instant::now();
         observer.on_event(ScanEvent::PhaseStarted(Phase::VerifyBytes));
         groups = verify_groups_byte_for_byte(groups, config.strict, observer, &mut warnings)?;
+        stats.verify_bytes_duration = verify_start.elapsed();
         observer.on_event(ScanEvent::PhaseFinished(Phase::VerifyBytes));
     }
 
     groups = apply_dir_scope(groups, config.dir_scope);
+    stats.total_duration = total_start.elapsed();
 
     Ok(ScanReport {
         groups,
         hardlinks,
         warnings,
+        stats,
     })
 }
 
@@ -327,6 +361,7 @@ pub(crate) fn find_candidates(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_candidates_with_options(
     files: Vec<FileInfo>,
@@ -340,6 +375,24 @@ pub(crate) fn find_candidates_with_options(
 ) -> DedupResult<Vec<CandidateGroup>> {
     let same_size_files =
         filter_same_size_candidates(files, same_name, report_hardlinks, hardlinks);
+    fingerprint_candidates_with_options(
+        same_size_files,
+        threads,
+        strict,
+        same_name,
+        observer,
+        warnings,
+    )
+}
+
+fn fingerprint_candidates_with_options(
+    same_size_files: Vec<FileInfo>,
+    threads: usize,
+    strict: bool,
+    same_name: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
+) -> DedupResult<Vec<CandidateGroup>> {
     if same_size_files.is_empty() {
         return Ok(Vec::new());
     }
