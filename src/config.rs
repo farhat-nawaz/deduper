@@ -550,3 +550,165 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_size_parses_fractional_edge_cases_and_case_variants() {
+        assert_eq!("0.0MB".parse::<FileSize>().unwrap().bytes(), 0);
+        assert_eq!("1.5KiB".parse::<FileSize>().unwrap().bytes(), 1536);
+        assert_eq!("0.001KB".parse::<FileSize>().unwrap().bytes(), 1);
+        assert_eq!("2.5 k".parse::<FileSize>().unwrap().bytes(), 2560);
+        assert_eq!("1.25 mib".parse::<FileSize>().unwrap().bytes(), 1_310_720);
+        assert_eq!("1.5B".parse::<FileSize>().unwrap().bytes(), 2);
+        assert_eq!(FileSize::from_bytes(42).bytes(), 42);
+    }
+
+    #[test]
+    fn file_size_rejects_malformed_and_overflowing_values() {
+        for bad in [
+            "",
+            "   ",
+            "123",
+            "KB",
+            "-5KB",
+            "-1.5MB",
+            ".5MB",
+            "5.MB",
+            "1.2.3MB",
+            "1e100GB",
+            "99999999999999999999TB",
+            "10PB",
+        ] {
+            assert!(bad.parse::<FileSize>().is_err(), "expected `{bad}` to fail");
+        }
+    }
+
+    #[test]
+    fn time_spec_handles_leap_years_epoch_and_all_relative_units() {
+        // Unix epoch itself
+        assert_eq!(parse_time_spec("1970-01-01").unwrap(), UNIX_EPOCH);
+        assert_eq!(parse_time_spec("1970-01-01T00:00:00Z").unwrap(), UNIX_EPOCH);
+        assert_eq!(parse_time_spec("1970-01-01 00:00:00z").unwrap(), UNIX_EPOCH);
+        // Without seconds component
+        assert_eq!(
+            parse_time_spec("1970-01-01T01:30").unwrap(),
+            UNIX_EPOCH + Duration::from_secs(5400)
+        );
+        // Leap years: 2000 and 2024 are leap years; 1900 and 2025 are not
+        assert!(parse_time_spec("2024-02-29").is_ok());
+        assert!(parse_time_spec("2000-02-29").is_ok());
+        assert!(parse_time_spec("2025-02-29").is_err());
+        assert!(parse_time_spec("1900-02-29").is_err());
+
+        // Relative units & aliases
+        for spec in [
+            "0s", "10s", "5sec", "2secs", "3m", "4min", "5mins", "1h", "2hr", "3hrs", "1d", "2day",
+            "3days", "1w", "2wk", "3wks", "1y", "2yr", "3yrs", "7D", "12H",
+        ] {
+            assert!(parse_time_spec(spec).is_ok(), "expected `{spec}` to parse");
+        }
+    }
+
+    #[test]
+    fn time_spec_rejects_invalid_dates_times_and_overflows() {
+        for bad in [
+            "",
+            "   ",
+            "30",
+            "30x",
+            "2025-00-01",
+            "2025-13-01",
+            "2025-01-00",
+            "2025-04-31",
+            "2025-01-01-01",
+            "2025-01-01T24:00:00Z",
+            "2025-01-01T12:60:00Z",
+            "2025-01-01T12:00:60Z",
+            "2025-01-01T01:02:03:04",
+            "99999999999999999999y",
+        ] {
+            assert!(
+                parse_time_spec(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_policy_parses_all_fourteen_variants_and_rejects_unknown() {
+        let cases = [
+            ("newest", KeepPolicy::Newest),
+            ("oldest", KeepPolicy::Oldest),
+            ("newest-created", KeepPolicy::NewestCreated),
+            ("oldest-created", KeepPolicy::OldestCreated),
+            ("shortest-path", KeepPolicy::ShortestPath),
+            ("longest-path", KeepPolicy::LongestPath),
+            ("shallowest", KeepPolicy::Shallowest),
+            ("deepest", KeepPolicy::Deepest),
+            ("shortest-name", KeepPolicy::ShortestName),
+            ("longest-name", KeepPolicy::LongestName),
+            ("alphabetical", KeepPolicy::Alphabetical),
+            ("reverse-alphabetical", KeepPolicy::ReverseAlphabetical),
+            ("first-root", KeepPolicy::FirstRoot),
+            ("last-root", KeepPolicy::LastRoot),
+            ("  OLDEST-CREATED ", KeepPolicy::OldestCreated),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(raw.parse::<KeepPolicy>().unwrap(), expected);
+        }
+        assert!("random".parse::<KeepPolicy>().is_err());
+        assert!("".parse::<KeepPolicy>().is_err());
+    }
+
+    #[test]
+    fn keep_strategy_empty_policies_falls_back_to_default() {
+        let strategy = KeepStrategy::from_policies(vec![]);
+        assert_eq!(strategy.policies, vec![KeepPolicy::Newest]);
+    }
+
+    #[test]
+    fn scan_config_validate_checks_all_bounds_and_roots() {
+        assert!(
+            ScanConfig::from_roots(Vec::<PathBuf>::new())
+                .validate()
+                .is_err()
+        );
+
+        // Equal bounds are valid
+        let equal_bounds = ScanConfig::new("/tmp").with_filter(FileFilter {
+            min_file_size: Some(FileSize::from_bytes(100)),
+            max_file_size: Some(FileSize::from_bytes(100)),
+            min_depth: Some(2),
+            max_depth: Some(2),
+            modified_after: Some(UNIX_EPOCH + Duration::from_secs(1000)),
+            modified_before: Some(UNIX_EPOCH + Duration::from_secs(1000)),
+            ..FileFilter::default()
+        });
+        assert!(equal_bounds.validate().is_ok());
+
+        // Thread clamping
+        let zero_threads = ScanConfig::new("/tmp").with_threads(0);
+        assert_eq!(zero_threads.effective_threads(), 1);
+        assert!(ScanConfig::new("/tmp").effective_threads() >= 1);
+    }
+
+    #[test]
+    fn action_is_mutating_only_for_non_dry_run_variants() {
+        assert!(!Action::DryRun.is_mutating());
+        assert!(Action::Delete.is_mutating());
+        assert!(Action::Trash.is_mutating());
+        assert!(
+            Action::MoveTo {
+                dest_dir: PathBuf::from("/q")
+            }
+            .is_mutating()
+        );
+        assert!(Action::Hardlink.is_mutating());
+        assert!(Action::Symlink { relative: false }.is_mutating());
+        assert!(Action::Symlink { relative: true }.is_mutating());
+        assert!(Action::Reflink.is_mutating());
+    }
+}

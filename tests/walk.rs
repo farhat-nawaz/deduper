@@ -526,3 +526,141 @@ fn modified_after_and_modified_before_filter_by_mtime() {
         vec![file]
     );
 }
+
+#[test]
+fn include_ext_and_exclude_ext_combine_with_exclude_taking_precedence() {
+    let dir = tempdir().unwrap();
+    let jpg = write_file(dir.path(), "a.jpg", b"1");
+    write_file(dir.path(), "b.png", b"2");
+    write_file(dir.path(), "c.txt", b"3");
+    write_file(dir.path(), "noext", b"4");
+
+    let filter = FileFilter {
+        include_extensions: vec!["jpg".into(), "png".into()],
+        exclude_extensions: vec!["PNG".into()],
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![jpg]);
+}
+
+#[test]
+fn multiple_include_patterns_use_or_semantics_and_exclude_overrides() {
+    let dir = tempdir().unwrap();
+    let keep_a = write_file(dir.path(), "photo_1.jpg", b"1");
+    let keep_b = write_file(dir.path(), "doc_1.pdf", b"2");
+    write_file(dir.path(), "photo_tmp.jpg", b"3");
+    write_file(dir.path(), "other.bin", b"4");
+
+    let filter = FileFilter {
+        include_patterns: vec![
+            PathPattern::parse_glob("*.jpg").unwrap(),
+            PathPattern::parse_glob("*.pdf").unwrap(),
+        ],
+        exclude_patterns: vec![PathPattern::parse_glob("*_tmp.*").unwrap()],
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![keep_b, keep_a]);
+}
+
+#[test]
+fn respect_gitignore_supports_nested_gitignore_negation_and_dot_ignore_and_filters() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), ".gitignore", b"*.log\n!important.log\n");
+    write_file(dir.path(), ".ignore", b"*.tmp\n");
+
+    let important = write_file(dir.path(), "important.log", b"keep");
+    write_file(dir.path(), "debug.log", b"skip");
+    write_file(dir.path(), "scratch.tmp", b"skip");
+
+    let sub = make_dir(dir.path(), "sub");
+    write_file(&sub, ".gitignore", b"local_skip.txt\n");
+    let sub_keep = write_file(&sub, "local_keep.txt", b"keep");
+    write_file(&sub, "local_skip.txt", b"skip");
+
+    let excluded = make_dir(dir.path(), "vendor");
+    write_file(&excluded, "lib.txt", b"skip via exclude_dirs");
+
+    let filter = FileFilter {
+        respect_gitignore: true,
+        exclude_dirs: vec!["vendor".into()],
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![important, sub_keep]);
+}
+
+#[test]
+fn respect_gitignore_honors_min_depth_max_depth_and_nonexistent_root() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "d1.txt", b"1");
+    let sub = make_dir(dir.path(), "sub");
+    let d2 = write_file(&sub, "d2.txt", b"2");
+    let deep = make_dir(&sub, "deep");
+    write_file(&deep, "d3.txt", b"3");
+
+    let filter = FileFilter {
+        respect_gitignore: true,
+        min_depth: Some(2),
+        max_depth: Some(2),
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![d2]);
+
+    let missing = PathBuf::from("/definitely/does/not/exist/gitignore_root");
+    assert!(matches!(
+        find_files(&missing, &filter),
+        Err(DedupError::Metadata { .. })
+    ));
+}
+
+#[test]
+fn one_file_system_flag_scans_normal_local_files() {
+    let dir = tempdir().unwrap();
+    let a = write_file(dir.path(), "a.txt", b"a");
+    let sub = make_dir(dir.path(), "sub");
+    let b = write_file(&sub, "b.txt", b"b");
+
+    let filter = FileFilter {
+        one_file_system: true,
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![a, b]);
+}
+
+#[test]
+fn max_depth_zero_yields_only_root_when_root_is_a_file_and_nothing_for_dir() {
+    let dir = tempdir().unwrap();
+    let file = write_file(dir.path(), "top.txt", b"top");
+
+    let filter = FileFilter {
+        max_depth: Some(0),
+        ..FileFilter::default()
+    };
+    assert!(find_files(dir.path(), &filter).unwrap().is_empty());
+    assert_eq!(
+        sorted_paths(find_files(&file, &filter).unwrap()),
+        vec![file]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_symlinks_errors_on_symlink_loop_in_strict_find_files() {
+    let dir = tempdir().unwrap();
+    let sub = make_dir(dir.path(), "sub");
+    write_file(&sub, "a.txt", b"hello");
+    std::os::unix::fs::symlink(dir.path(), sub.join("loop_back")).unwrap();
+
+    let filter = FileFilter {
+        follow_symlinks: true,
+        ..FileFilter::default()
+    };
+    assert!(matches!(
+        find_files(dir.path(), &filter),
+        Err(DedupError::WalkDir { .. })
+    ));
+}

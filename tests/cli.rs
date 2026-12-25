@@ -511,3 +511,239 @@ fn cli_max_depth_limits_scan_depth() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("Duplicate Groups:  0"));
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_hardlink_mode_links_duplicate_to_keeper_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.bin", b"hardlink e2e payload");
+    write_file(dir.path(), "b.bin", b"hardlink e2e payload");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--hardlink", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let meta_a = std::fs::metadata(dir.path().join("a.bin")).unwrap();
+    let meta_b = std::fs::metadata(dir.path().join("b.bin")).unwrap();
+    assert_eq!((meta_a.dev(), meta_a.ino()), (meta_b.dev(), meta_b.ino()));
+    assert_eq!(
+        std::fs::read(dir.path().join("b.bin")).unwrap(),
+        b"hardlink e2e payload"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_relative_symlink_mode_creates_working_relative_link() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a/orig.txt", b"symlink e2e payload");
+    write_file(dir.path(), "b/dup.txt", b"symlink e2e payload");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--symlink",
+            "--relative-symlinks",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let link_target = std::fs::read_link(dir.path().join("b/dup.txt")).unwrap();
+    assert!(link_target.is_relative());
+    assert_eq!(
+        std::fs::read(dir.path().join("b/dup.txt")).unwrap(),
+        b"symlink e2e payload"
+    );
+}
+
+#[test]
+fn cli_apply_plan_with_move_to_and_invalid_plan_files() {
+    let dir = tempdir().unwrap();
+    let quarantine = tempdir().unwrap();
+    let plan_dir = tempdir().unwrap();
+    let plan_file = plan_dir.path().join("plan.json");
+
+    write_file(dir.path(), "a.txt", b"apply move payload");
+    write_file(dir.path(), "b.txt", b"apply move payload");
+
+    let export_out = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--export-plan",
+            plan_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+
+    let apply_out = deduper_bin()
+        .args([
+            "--apply-plan",
+            plan_file.to_str().unwrap(),
+            "--move-to",
+            quarantine.path().to_str().unwrap(),
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    assert!(dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("b.txt").exists());
+    assert!(quarantine.path().join("b.txt").exists());
+
+    // Corrupt and missing plan files exit nonzero.
+    let bad_plan = plan_dir.path().join("bad.json");
+    std::fs::write(&bad_plan, "not json").unwrap();
+    assert!(
+        !deduper_bin()
+            .args(["--apply-plan", bad_plan.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !deduper_bin()
+            .args(["--apply-plan", "/no/such/plan.json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_strict_aborts_on_unreadable_dir_while_default_warns_and_continues() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"readable dup");
+    write_file(dir.path(), "b.txt", b"readable dup");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    write_file(&locked, "x.txt", b"secret");
+
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&locked, perms).unwrap();
+
+    let default_out = deduper_bin().arg(dir.path()).output().unwrap();
+    let strict_out = deduper_bin()
+        .arg(dir.path())
+        .arg("--strict")
+        .output()
+        .unwrap();
+
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&locked, perms).unwrap();
+
+    assert!(default_out.status.success());
+    let stdout = String::from_utf8_lossy(&default_out.stdout);
+    let stderr = String::from_utf8_lossy(&default_out.stderr);
+    assert!(stdout.contains("Duplicate Groups:  1"));
+    assert!(stdout.contains("Skipped (errors):  1"));
+    assert!(stderr.contains("warning:"));
+
+    assert!(!strict_out.status.success());
+}
+
+#[test]
+fn cli_modified_time_filters_and_invalid_bounds_behave_correctly() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"recent dup");
+    write_file(dir.path(), "b.txt", b"recent dup");
+
+    let after_ok = deduper_bin()
+        .arg(dir.path())
+        .args(["--modified-after", "2020-01-01"])
+        .output()
+        .unwrap();
+    assert!(after_ok.status.success());
+    assert!(String::from_utf8_lossy(&after_ok.stdout).contains("Duplicate Groups:  1"));
+
+    let before_old = deduper_bin()
+        .arg(dir.path())
+        .args(["--modified-before", "2020-01-01"])
+        .output()
+        .unwrap();
+    assert!(before_old.status.success());
+    assert!(String::from_utf8_lossy(&before_old.stdout).contains("Duplicate Groups:  0"));
+
+    // Invalid depth bounds exit nonzero.
+    let bad_depth = deduper_bin()
+        .arg(dir.path())
+        .args(["--min-depth", "3", "--max-depth", "1"])
+        .output()
+        .unwrap();
+    assert!(!bad_depth.status.success());
+}
+
+#[test]
+fn cli_rejects_conflicting_flags_and_handles_zero_duplicates_delete_without_prompting() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "only_unique.txt", b"solo");
+
+    assert!(
+        !deduper_bin()
+            .arg(dir.path())
+            .args(["--delete", "--trash"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !deduper_bin()
+            .arg(dir.path())
+            .args(["--same-dir-only", "--cross-dir-only"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !deduper_bin()
+            .arg(dir.path())
+            .arg("--relative-symlinks")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // With 0 duplicates, `--delete` without `--yes` and closed stdin must NOT print "Aborted".
+    let no_dups = deduper_bin()
+        .arg(dir.path())
+        .arg("--delete")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(no_dups.status.success());
+    assert!(!String::from_utf8_lossy(&no_dups.stdout).contains("Aborted"));
+    assert!(dir.path().join("only_unique.txt").exists());
+}
