@@ -45,6 +45,16 @@ pub enum DedupError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("failed to {action} `{path}`: {message}")]
+    Action {
+        action: &'static str,
+        path: PathBuf,
+        message: String,
+    },
+
+    #[error("failed to process plan file `{path}`: {message}")]
+    PlanIo { path: PathBuf, message: String },
 }
 
 /// A non-fatal I/O error encountered during scanning when running in
@@ -63,7 +73,9 @@ impl ScanWarning {
             | DedupError::Metadata { path, source }
             | DedupError::Delete { path, source } => (path.clone(), format!("{err}: {source}")),
             DedupError::WalkDir { path, source } => (path.clone(), format!("{err}: {source}")),
-            DedupError::IdentityChanged { path } => (path.clone(), err.to_string()),
+            DedupError::IdentityChanged { path }
+            | DedupError::Action { path, .. }
+            | DedupError::PlanIo { path, .. } => (path.clone(), err.to_string()),
             DedupError::InvalidArgument { message } => (PathBuf::new(), message.clone()),
         };
 

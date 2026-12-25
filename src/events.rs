@@ -9,6 +9,7 @@ pub enum Phase {
     Discover,
     Fingerprint,
     FullHash,
+    VerifyBytes,
     Execute,
 }
 
@@ -18,6 +19,7 @@ pub enum ScanEvent<'a> {
     PhaseStarted(Phase),
     ProcessingFile(&'a Path),
     FileDeleted(&'a Path),
+    FileTransformed(&'a Path),
     FileSkipped { path: &'a Path, reason: SkipReason },
     Warning(&'a ScanWarning),
     PhaseFinished(Phase),

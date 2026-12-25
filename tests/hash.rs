@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use deduper::error::DedupError;
 use deduper::fs::FileInfo;
 use deduper::hash::fingerprint::fingerprint_file;
-use deduper::hash::hash_file;
+use deduper::hash::{files_are_byte_identical, hash_file};
 use tempfile::{NamedTempFile, tempdir};
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> FileInfo {
@@ -246,6 +246,21 @@ fn fingerprint_reflects_content_appended_after_discovery() {
     let from_fresh = fingerprint_file(&fresh_info).unwrap();
     assert_eq!(from_stale.size(), fresh_info.size);
     assert_eq!(from_stale, from_fresh);
+}
+
+#[test]
+fn files_are_byte_identical_detects_equal_and_differing_files() {
+    let dir = tempdir().unwrap();
+    let a = write_file(dir.path(), "a.bin", &pattern(0x5A, 150 * 1024));
+    let b = write_file(dir.path(), "b.bin", &pattern(0x5A, 150 * 1024));
+    let mut diff_bytes = pattern(0x5A, 150 * 1024);
+    diff_bytes[100_000] = 0x00;
+    let c = write_file(dir.path(), "c.bin", &diff_bytes);
+    let d = write_file(dir.path(), "d.bin", &pattern(0x5A, 100));
+
+    assert!(files_are_byte_identical(&a.path, &b.path).unwrap());
+    assert!(!files_are_byte_identical(&a.path, &c.path).unwrap());
+    assert!(!files_are_byte_identical(&a.path, &d.path).unwrap());
 }
 
 #[test]

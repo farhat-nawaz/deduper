@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 
 use deduper::{
     Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter,
-    FileIdentity, FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, ScanConfig, ScanEvent,
-    SkipReason, execute_deletion_plan, plan_deletion,
+    FileIdentity, FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, PlanManifest, ScanConfig,
+    ScanEvent, SkipReason, execute_deletion_plan, execute_plan, plan_deletion,
 };
 use tempfile::tempdir;
 
@@ -332,6 +332,7 @@ fn delete_action_removes_only_duplicates_and_emits_phase_events() {
         ScanEvent::PhaseStarted(phase) => started_phases.lock().unwrap().push(phase),
         ScanEvent::FileDeleted(path) => deleted_paths.lock().unwrap().push(path.to_path_buf()),
         ScanEvent::ProcessingFile(_)
+        | ScanEvent::FileTransformed(_)
         | ScanEvent::FileSkipped { .. }
         | ScanEvent::Warning(_)
         | ScanEvent::PhaseFinished(_) => {}
@@ -435,4 +436,179 @@ fn unreadable_subdirectory_warns_by_default_and_errors_in_strict_mode() {
     assert_eq!(warned_report.groups.len(), 1);
     assert_eq!(warned_report.warnings.len(), 1);
     assert!(matches!(strict_result, Err(DedupError::WalkDir { .. })));
+}
+
+#[test]
+fn verify_bytes_emits_verify_phase_and_confirms_identical_files() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.bin", b"identical verified content");
+    write_file(dir.path(), "b.bin", b"identical verified content");
+
+    let phases = Mutex::new(Vec::new());
+    let observer = |event: ScanEvent<'_>| {
+        if let ScanEvent::PhaseStarted(p) = event {
+            phases.lock().unwrap().push(p);
+        }
+    };
+
+    let config = ScanConfig::new(dir.path()).with_verify_bytes(true);
+    let report = Deduper::new(config)
+        .with_observer(&observer)
+        .scan()
+        .unwrap();
+
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+    assert!(phases.lock().unwrap().contains(&Phase::VerifyBytes));
+}
+
+#[test]
+fn move_to_quarantines_files_preserving_relative_paths_and_prunes_empty_dirs() {
+    let dir = tempdir().unwrap();
+    let quarantine = tempdir().unwrap();
+
+    let keeper = write_file(dir.path(), "keep/a.txt", b"shared payload");
+    let dup = write_file(dir.path(), "nested/deep/b.txt", b"shared payload");
+
+    let plan = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper: keeper.clone(),
+            to_delete: vec![dup.clone()],
+        }],
+    };
+
+    let action = Action::MoveTo {
+        dest_dir: quarantine.path().to_path_buf(),
+    };
+    let report = execute_plan(&plan, &action, dir.path(), true, &NoopObserver).unwrap();
+
+    assert_eq!(report.deleted_count, 1);
+    assert!(keeper.path.exists());
+    assert!(!dup.path.exists());
+    assert!(quarantine.path().join("nested/deep/b.txt").exists());
+    assert!(!dir.path().join("nested/deep").exists());
+    assert!(!dir.path().join("nested").exists());
+    assert!(dir.path().exists(), "root_dir must never be pruned");
+    assert_eq!(report.pruned_dirs.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlink_action_replaces_duplicate_with_shared_inode() {
+    let dir = tempdir().unwrap();
+    let keeper = write_file(dir.path(), "keeper.bin", b"hardlink payload");
+    let dup = write_file(dir.path(), "dup.bin", b"hardlink payload");
+    assert_ne!(keeper.identity, dup.identity);
+
+    let plan = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper: keeper.clone(),
+            to_delete: vec![dup.clone()],
+        }],
+    };
+
+    let report = execute_plan(&plan, &Action::Hardlink, dir.path(), false, &NoopObserver).unwrap();
+    assert_eq!(report.deleted_count, 1);
+
+    let refreshed_dup = FileInfo::try_from(dup.path.clone()).unwrap();
+    assert_eq!(refreshed_dup.identity, keeper.identity);
+    assert_eq!(std::fs::read(&dup.path).unwrap(), b"hardlink payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_action_supports_absolute_and_relative_symlinks() {
+    let dir = tempdir().unwrap();
+    let keeper = write_file(dir.path(), "orig/keeper.txt", b"symlink payload");
+    let dup_abs = write_file(dir.path(), "sub/dup_abs.txt", b"symlink payload");
+    let dup_rel = write_file(dir.path(), "sub/deep/dup_rel.txt", b"symlink payload");
+
+    let plan_abs = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper: keeper.clone(),
+            to_delete: vec![dup_abs.clone()],
+        }],
+    };
+    execute_plan(
+        &plan_abs,
+        &Action::Symlink { relative: false },
+        dir.path(),
+        false,
+        &NoopObserver,
+    )
+    .unwrap();
+    let abs_target = std::fs::read_link(&dup_abs.path).unwrap();
+    assert!(abs_target.is_absolute());
+    assert_eq!(std::fs::read(&dup_abs.path).unwrap(), b"symlink payload");
+
+    let plan_rel = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper: keeper.clone(),
+            to_delete: vec![dup_rel.clone()],
+        }],
+    };
+    execute_plan(
+        &plan_rel,
+        &Action::Symlink { relative: true },
+        dir.path(),
+        false,
+        &NoopObserver,
+    )
+    .unwrap();
+    let rel_target = std::fs::read_link(&dup_rel.path).unwrap();
+    assert!(rel_target.is_relative());
+    assert_eq!(rel_target, PathBuf::from("../../orig/keeper.txt"));
+    assert_eq!(std::fs::read(&dup_rel.path).unwrap(), b"symlink payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn reflink_action_clones_or_errors_cleanly_without_losing_data() {
+    let dir = tempdir().unwrap();
+    let keeper = write_file(dir.path(), "keeper.bin", b"reflink payload");
+    let dup = write_file(dir.path(), "dup.bin", b"reflink payload");
+
+    let plan = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper: keeper.clone(),
+            to_delete: vec![dup.clone()],
+        }],
+    };
+
+    match execute_plan(&plan, &Action::Reflink, dir.path(), false, &NoopObserver) {
+        Ok(report) => {
+            assert_eq!(report.deleted_count, 1);
+            assert_eq!(std::fs::read(&dup.path).unwrap(), b"reflink payload");
+        }
+        Err(DedupError::Action { action, .. }) => {
+            assert_eq!(action, "reflink");
+            assert_eq!(std::fs::read(&dup.path).unwrap(), b"reflink payload");
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn plan_manifest_json_round_trips_and_script_quotes_special_filenames() {
+    let dir = tempdir().unwrap();
+    let keeper = write_file(dir.path(), "orig file.txt", b"content");
+    let dup = write_file(dir.path(), "bob's $(rm -rf);file.txt", b"content");
+
+    let plan = DeletionPlan {
+        groups: vec![DeletionGroup {
+            keeper,
+            to_delete: vec![dup],
+        }],
+    };
+
+    let manifest_path = dir.path().join("plan.json");
+    plan.export_json(dir.path(), &manifest_path).unwrap();
+
+    let loaded = PlanManifest::load_json(&manifest_path).unwrap();
+    assert_eq!(loaded.root_dir, dir.path());
+    assert_eq!(loaded.plan, plan);
+
+    let script = plan.to_shell_script(&Action::Delete, dir.path()).unwrap();
+    assert!(script.starts_with("#!/usr/bin/env sh\nset -eu\n"));
+    assert!(script.contains("bob'\\''s $(rm -rf);file.txt"));
 }
