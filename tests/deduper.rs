@@ -902,3 +902,191 @@ fn invalid_depth_and_time_ranges_fail_validation() {
         Err(DedupError::InvalidArgument { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn follow_symlinks_handles_loop_with_warning_and_deduplicates_self_target_symlink() {
+    let dir = tempdir().unwrap();
+    let a = write_file(dir.path(), "a.txt", b"real duplicate");
+    let b = write_file(dir.path(), "b.txt", b"real duplicate");
+    // Symlink pointing to `a.txt` inside the same tree shares `a`'s inode and must NOT
+    // create a 3rd duplicate entry.
+    std::os::unix::fs::symlink(&a.path, dir.path().join("link_to_a.txt")).unwrap();
+    // Directory symlink loop must warn and continue (not hang or crash).
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::os::unix::fs::symlink(dir.path(), sub.join("cycle")).unwrap();
+
+    let cfg = ScanConfig::new(dir.path()).with_filter(FileFilter {
+        follow_symlinks: true,
+        ..FileFilter::default()
+    });
+    let report = Deduper::new(cfg).scan().unwrap();
+
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+    assert!(!report.warnings.is_empty());
+    let paths: Vec<PathBuf> = report.groups[0]
+        .files
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    assert!(paths.contains(&a.path) || paths.contains(&dir.path().join("link_to_a.txt")));
+    assert!(paths.contains(&b.path));
+}
+
+#[test]
+fn same_name_works_for_large_files_above_sampling_threshold() {
+    let dir = tempdir().unwrap();
+    let big = vec![0x7E; 250 * 1024];
+    write_file(dir.path(), "d1/movie.bin", &big);
+    write_file(dir.path(), "d2/movie.bin", &big);
+    write_file(dir.path(), "d3/other_movie.bin", &big);
+
+    let cfg = ScanConfig::new(dir.path()).with_same_name(true);
+    let report = Deduper::new(cfg).scan().unwrap();
+
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+    assert!(
+        report.groups[0]
+            .files
+            .iter()
+            .all(|f| f.path.file_name().unwrap() == "movie.bin")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn report_hardlinks_and_independent_copy_reports_both_accurately() {
+    let dir = tempdir().unwrap();
+    let orig = write_file(dir.path(), "orig.bin", b"shared payload");
+    let link = dir.path().join("link.bin");
+    std::fs::hard_link(&orig.path, &link).unwrap();
+    let copy = write_file(dir.path(), "copy.bin", b"shared payload");
+
+    let cfg = ScanConfig::new(dir.path()).with_report_hardlinks(true);
+    let report = Deduper::new(cfg).scan().unwrap();
+
+    assert_eq!(report.hardlinks.len(), 1);
+    assert_eq!(report.hardlinks[0].paths.len(), 2);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+    assert!(report.groups[0].files.iter().any(|f| f.path == copy.path));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_file_warns_by_default_and_errors_in_strict_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "ok_1.bin", b"readable");
+    write_file(dir.path(), "ok_2.bin", b"readable");
+    let locked = write_file(dir.path(), "locked.bin", b"readable");
+
+    let mut perms = std::fs::metadata(&locked.path).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&locked.path, perms).unwrap();
+
+    let default_report = Deduper::new(ScanConfig::new(dir.path())).scan().unwrap();
+    let strict_res = Deduper::new(ScanConfig::new(dir.path()).with_strict(true)).scan();
+
+    let mut perms = std::fs::metadata(&locked.path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&locked.path, perms).unwrap();
+
+    assert_eq!(default_report.groups.len(), 1);
+    assert_eq!(default_report.groups[0].files.len(), 2);
+    assert_eq!(default_report.warnings.len(), 1);
+    assert!(matches!(strict_res, Err(DedupError::Open { .. })));
+}
+
+#[test]
+fn plan_deletion_with_multiple_reference_files_never_deletes_any_reference_file() {
+    let mut ref_old = fake_file("/ref/old.bin", 100, 1_000, 1);
+    ref_old.is_reference = true;
+    let mut ref_new = fake_file("/ref/new.bin", 100, 2_000, 2);
+    ref_new.is_reference = true;
+    let disp_a = fake_file("/downloads/a.bin", 100, 3_000, 3);
+    let disp_b = fake_file("/downloads/b.bin", 100, 4_000, 4);
+
+    // Even with KeepPolicy::Newest (where downloads/b.bin is newest),
+    // the keeper MUST be picked from reference files (ref_new), and ref_old MUST NOT be deleted.
+    let plan = plan_deletion(
+        vec![DuplicateGroup {
+            files: vec![
+                ref_old.clone(),
+                ref_new.clone(),
+                disp_a.clone(),
+                disp_b.clone(),
+            ],
+        }],
+        KeepPolicy::Newest,
+    );
+
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].keeper.path, ref_new.path);
+    let deleted: Vec<PathBuf> = plan.groups[0]
+        .to_delete
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    assert_eq!(deleted, vec![disp_a.path, disp_b.path]);
+    assert!(!deleted.contains(&ref_old.path));
+}
+
+#[test]
+fn plan_deletion_handles_empty_input_and_single_file_groups() {
+    assert!(plan_deletion(vec![], KeepPolicy::Newest).groups.is_empty());
+
+    let solo = fake_file("/tmp/only.bin", 100, 1_000, 1);
+    let plan = plan_deletion(
+        vec![DuplicateGroup { files: vec![solo] }],
+        KeepPolicy::Oldest,
+    );
+    assert!(plan.groups.is_empty());
+}
+
+#[test]
+fn created_keep_policy_falls_back_to_modified_when_created_is_none() {
+    let a = fake_file("/tmp/a.bin", 100, 1_000, 1);
+    let b = fake_file("/tmp/b.bin", 100, 2_000, 2);
+    assert!(a.created.is_none() && b.created.is_none());
+
+    let newest = plan_deletion(
+        vec![DuplicateGroup {
+            files: vec![a.clone(), b.clone()],
+        }],
+        KeepPolicy::NewestCreated,
+    );
+    let oldest = plan_deletion(
+        vec![DuplicateGroup {
+            files: vec![a.clone(), b.clone()],
+        }],
+        KeepPolicy::OldestCreated,
+    );
+
+    assert_eq!(newest.groups[0].keeper.path, b.path);
+    assert_eq!(oldest.groups[0].keeper.path, a.path);
+}
+
+#[test]
+fn prefer_keep_pattern_takes_precedence_over_prefer_delete_pattern() {
+    // Matches BOTH prefer_keep and prefer_delete: prefer_keep wins.
+    let both = fake_file("/originals/photo_copy.jpg", 100, 1_000, 1);
+    let plain = fake_file("/incoming/photo.jpg", 100, 2_000, 2);
+
+    let strategy = KeepStrategy::from(KeepPolicy::Newest)
+        .with_prefer_keep_patterns(vec![PathPattern::parse("**/originals/**").unwrap()])
+        .with_prefer_delete_patterns(vec![PathPattern::parse("*copy*").unwrap()]);
+
+    let plan = plan_deletion_with_strategy(
+        vec![DuplicateGroup {
+            files: vec![both.clone(), plain],
+        }],
+        &strategy,
+    );
+
+    assert_eq!(plan.groups[0].keeper.path, both.path);
+}

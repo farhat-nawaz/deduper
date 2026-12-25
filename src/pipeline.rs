@@ -974,4 +974,163 @@ mod tests {
 
         assert_eq!(normalized, expected);
     }
+
+    // ====================================================================
+    // 4. White-box tests for verify_groups_byte_for_byte, dir_scope & warnings
+    // ====================================================================
+
+    #[test]
+    fn verify_groups_byte_for_byte_splits_a_synthetic_hash_collision() {
+        let dir = tempdir().unwrap();
+        let a = write_file(dir.path(), "a.bin", b"identical payload");
+        let b = write_file(dir.path(), "b.bin", b"identical payload");
+        let imposter = write_file(dir.path(), "imposter.bin", b"different payload");
+
+        let mut warnings = Vec::new();
+        let groups = vec![DuplicateGroup {
+            files: vec![a.clone(), imposter, b.clone()],
+        }];
+        let verified =
+            verify_groups_byte_for_byte(groups, true, &NoopObserver, &mut warnings).unwrap();
+
+        assert!(warnings.is_empty());
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].files.len(), 2);
+        assert_eq!(verified[0].files[0].path, a.path);
+        assert_eq!(verified[0].files[1].path, b.path);
+    }
+
+    #[test]
+    fn verify_groups_byte_for_byte_drops_group_when_all_files_differ() {
+        let dir = tempdir().unwrap();
+        let a = write_file(dir.path(), "a.bin", b"content one");
+        let b = write_file(dir.path(), "b.bin", b"content two");
+
+        let mut warnings = Vec::new();
+        let verified = verify_groups_byte_for_byte(
+            vec![DuplicateGroup { files: vec![a, b] }],
+            true,
+            &NoopObserver,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert!(verified.is_empty());
+    }
+
+    #[test]
+    fn verify_groups_byte_for_byte_warns_or_errors_when_file_vanishes() {
+        let dir = tempdir().unwrap();
+        let a = write_file(dir.path(), "a.bin", b"same");
+        let b = write_file(dir.path(), "b.bin", b"same");
+        std::fs::remove_file(&b.path).unwrap();
+
+        let mut warnings = Vec::new();
+        let warned = verify_groups_byte_for_byte(
+            vec![DuplicateGroup {
+                files: vec![a.clone(), b.clone()],
+            }],
+            false,
+            &NoopObserver,
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(warned.is_empty());
+        assert_eq!(warnings.len(), 1);
+
+        let mut strict_warnings = Vec::new();
+        let strict = verify_groups_byte_for_byte(
+            vec![DuplicateGroup { files: vec![a, b] }],
+            true,
+            &NoopObserver,
+            &mut strict_warnings,
+        );
+        assert!(strict.is_err());
+    }
+
+    #[test]
+    fn apply_dir_scope_splits_same_dir_and_filters_cross_dir() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d1")).unwrap();
+        std::fs::create_dir_all(dir.path().join("d2")).unwrap();
+        std::fs::create_dir_all(dir.path().join("d3")).unwrap();
+
+        let d1_a = write_file(dir.path(), "d1/a.bin", b"same");
+        let d1_b = write_file(dir.path(), "d1/b.bin", b"same");
+        let d2_a = write_file(dir.path(), "d2/a.bin", b"same");
+        let d2_b = write_file(dir.path(), "d2/b.bin", b"same");
+        let d3_solo = write_file(dir.path(), "d3/solo.bin", b"same");
+
+        let mixed = vec![DuplicateGroup {
+            files: vec![
+                d1_a.clone(),
+                d1_b.clone(),
+                d2_a.clone(),
+                d2_b.clone(),
+                d3_solo,
+            ],
+        }];
+
+        // SameDirOnly should split into 2 groups (d1 and d2) and drop solo d3.
+        let same_only = apply_dir_scope(mixed.clone(), DirMatchScope::SameDirOnly);
+        assert_eq!(same_only.len(), 2);
+        assert!(same_only.iter().all(|g| g.files.len() == 2));
+
+        // CrossDirOnly keeps the mixed group (3 distinct parents) and drops single-dir groups.
+        let single_dir_only = vec![DuplicateGroup {
+            files: vec![d1_a, d1_b],
+        }];
+        assert_eq!(apply_dir_scope(mixed, DirMatchScope::CrossDirOnly).len(), 1);
+        assert!(apply_dir_scope(single_dir_only, DirMatchScope::CrossDirOnly).is_empty());
+    }
+
+    #[test]
+    fn warn_and_continue_skips_vanished_file_during_parallel_fingerprinting() {
+        let dir = tempdir().unwrap();
+        let good_a = write_file(dir.path(), "good_a.bin", b"same_size");
+        let good_b = write_file(dir.path(), "good_b.bin", b"same_size");
+        let vanished = write_file(dir.path(), "vanished.bin", b"same_size");
+        std::fs::remove_file(&vanished.path).unwrap();
+
+        let mut warnings = Vec::new();
+        let mut hardlinks = Vec::new();
+        let candidates = find_candidates_with_options(
+            vec![good_a, good_b, vanished],
+            4,
+            false,
+            false,
+            false,
+            &NoopObserver,
+            &mut hardlinks,
+            &mut warnings,
+        )
+        .unwrap();
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].files.len(), 2);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn warn_and_continue_skips_vanished_file_during_parallel_full_hashing() {
+        let dir = tempdir().unwrap();
+        let payload = pattern(0x42, 220 * 1024);
+        let a = write_file(dir.path(), "a.bin", &payload);
+        let b = write_file(dir.path(), "b.bin", &payload);
+        let vanished = write_file(dir.path(), "vanished.bin", &payload);
+        std::fs::remove_file(&vanished.path).unwrap();
+
+        let candidates = vec![CandidateGroup {
+            files: vec![a, b, vanished],
+            is_full_hash: false,
+        }];
+        let mut warnings = Vec::new();
+        let dups =
+            find_duplicates_with_options(candidates, &NoopObserver, 4, false, false, &mut warnings)
+                .unwrap();
+
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].files.len(), 2);
+        assert_eq!(warnings.len(), 1);
+    }
 }

@@ -244,4 +244,97 @@ mod tests {
         assert_eq!(plan.groups[0].to_delete.len(), 1);
         assert_eq!(plan.groups[0].to_delete[0].path, PathBuf::from("/a/2.txt"));
     }
+
+    #[test]
+    fn confirmation_prompt_renders_action_specific_messages() {
+        let plan = DeletionPlan::default();
+        let cases: Vec<(Action, &str)> = vec![
+            (Action::Delete, "will be deleted"),
+            (Action::Trash, "moved to Trash"),
+            (
+                Action::MoveTo {
+                    dest_dir: PathBuf::from("/quarantine"),
+                },
+                "moved to '/quarantine'",
+            ),
+            (Action::Hardlink, "replaced with hard links"),
+            (
+                Action::Symlink { relative: false },
+                "replaced with symlinks",
+            ),
+            (
+                Action::Symlink { relative: true },
+                "replaced with relative symlinks",
+            ),
+            (Action::Reflink, "deduplicated with reflinks"),
+        ];
+
+        for (action, expected_snippet) in cases {
+            let mut out = Vec::new();
+            let confirmed =
+                confirm_action_with(&plan, &action, Cursor::new("n\n"), &mut out).unwrap();
+            assert!(!confirmed);
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(
+                rendered.contains(expected_snippet),
+                "expected `{rendered}` to contain `{expected_snippet}`"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_selection_protects_reference_files_and_skips_all_ref_groups() {
+        let mut ref_a = fake_file("/ref/a.txt", 1);
+        ref_a.is_reference = true;
+        let mut ref_b = fake_file("/ref/b.txt", 2);
+        ref_b.is_reference = true;
+        let non_ref = fake_file("/downloads/c.txt", 3);
+
+        // Group 1: all reference -> skipped automatically without consuming input.
+        let all_ref = DuplicateGroup {
+            files: vec![ref_a.clone(), ref_b],
+        };
+        // Group 2: mixed -> even if user chooses [2] (non_ref), ref_a must NOT be deleted.
+        let mixed = DuplicateGroup {
+            files: vec![ref_a, non_ref.clone()],
+        };
+
+        let mut out = Vec::new();
+        let plan =
+            select_plan_interactively_with(vec![all_ref, mixed], Cursor::new("2\n"), &mut out)
+                .unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("[REF]"));
+        assert!(
+            plan.groups.is_empty(),
+            "ref_a must never be scheduled for deletion"
+        );
+    }
+
+    #[test]
+    fn interactive_selection_handles_eof_whitespace_duplicates_and_keeping_all() {
+        let g1 = DuplicateGroup {
+            files: vec![fake_file("/a/1.txt", 1), fake_file("/a/2.txt", 2)],
+        };
+        let g2 = DuplicateGroup {
+            files: vec![fake_file("/b/1.txt", 3), fake_file("/b/2.txt", 4)],
+        };
+        let g3 = DuplicateGroup {
+            files: vec![fake_file("/c/1.txt", 5), fake_file("/c/2.txt", 6)],
+        };
+
+        // g1: "1, 2" keeps all -> omitted; g2: "0" rejected, "1, 1" keeps #1 -> deletes #2; g3: EOF -> stops cleanly.
+        let mut out = Vec::new();
+        let plan = select_plan_interactively_with(
+            vec![g1, g2, g3],
+            Cursor::new("1, 2\n0\n1, 1\n"),
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].keeper.path, PathBuf::from("/b/1.txt"));
+        assert_eq!(plan.groups[0].to_delete[0].path, PathBuf::from("/b/2.txt"));
+    }
 }
