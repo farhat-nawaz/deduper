@@ -1,10 +1,12 @@
 mod cli;
 
+use std::io;
 use std::process::ExitCode;
 
-use clap::Parser;
-use deduper::{Action, Deduper, PlanManifest, ScanConfig, SortBy, execute_plan};
+use clap::{CommandFactory, Parser};
+use deduper::{Action, Deduper, PlanManifest, ScanConfig, execute_plan};
 
+use crate::cli::config_file::{apply_config_to_options, load_effective_config};
 use crate::cli::output::{OutputFormat, render_execution, render_plan, render_verbose_stats};
 use crate::cli::progress::TerminalObserver;
 use crate::cli::prompt::{confirm_action, select_plan_interactively};
@@ -23,14 +25,32 @@ fn main() -> ExitCode {
 }
 
 fn run() -> anyhow::Result<ExitCode> {
-    let options = cli::Options::parse();
+    let mut options = cli::Options::parse();
+
+    if let Some(shell) = options.generate_completions {
+        let mut cmd = cli::Options::command();
+        let bin_name = cmd.get_name().to_string();
+        clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if options.generate_man {
+        let cmd = cli::Options::command();
+        clap_mangen::Man::new(cmd).render(&mut io::stdout())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let cwd = std::env::current_dir()?;
+    let cfg = load_effective_config(options.config.as_deref(), options.no_config, &cwd)?;
+    apply_config_to_options(&mut options, &cfg)?;
+
     let skip_confirmation = options.yes;
     let interactive = options.interactive;
     let export_plan_path = options.export_plan.clone();
     let apply_plan_path = options.apply_plan.clone();
     let output_script_path = options.output_script.clone();
     let prune_empty_dirs = options.prune_empty_dirs;
-    let sort_by: SortBy = options.sort.into();
+    let sort_by = options.sort_by();
     let reverse = options.reverse;
     let top = options.top;
     let check_mode = options.check;

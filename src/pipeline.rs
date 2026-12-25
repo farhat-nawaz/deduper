@@ -6,14 +6,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use blake3::Hash;
-
-use crate::config::{DirMatchScope, ScanConfig};
+use crate::cache::{CacheEntryKind, CacheKey, HashCache};
+use crate::config::{DirMatchScope, HashAlgorithm, ScanConfig};
 use crate::error::{DedupError, DedupResult, ScanWarning};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::{FileIdentity, FileInfo, walk::find_files_with_warnings};
-use crate::hash::fingerprint::{FINGERPRINT_BUF_SIZE, Fingerprint, fingerprint_file_with_buf};
-use crate::hash::{HASH_BUF_SIZE, files_are_byte_identical, hash_file_with_buf};
+use crate::hash::fingerprint::{
+    FINGERPRINT_BUF_SIZE, Fingerprint, SAMPLE_SIZE, fingerprint_file_with_buf,
+};
+use crate::hash::{
+    ContentHash, HASH_BUF_SIZE, files_are_byte_identical, hash_file_with_buf_and_algorithm,
+};
 
 pub(crate) struct CandidateGroup {
     pub(crate) files: Vec<FileInfo>,
@@ -40,6 +43,8 @@ pub struct ScanStats {
     pub discovered_files: usize,
     pub size_candidates: usize,
     pub fingerprint_candidates: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
     pub discover_duration: Duration,
     pub fingerprint_duration: Duration,
     pub full_hash_duration: Duration,
@@ -63,8 +68,24 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
 
     let total_start = Instant::now();
     let threads = config.effective_threads();
+    let algorithm = config.hash_algorithm;
     let mut warnings = Vec::new();
     let mut stats = ScanStats::default();
+
+    let cache = if let Some(cache_path) = &config.cache_path {
+        if config.strict {
+            Some(HashCache::load(cache_path)?)
+        } else {
+            let (loaded, warning) = HashCache::load_or_empty(cache_path);
+            if let Some(w) = warning {
+                observer.on_event(ScanEvent::Warning(&w));
+                warnings.push(w);
+            }
+            Some(loaded)
+        }
+    } else {
+        None
+    };
 
     let discover_start = Instant::now();
     observer.on_event(ScanEvent::PhaseStarted(Phase::Discover));
@@ -129,6 +150,8 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
     let candidates = fingerprint_candidates_with_options(
         same_size_files,
         threads,
+        algorithm,
+        cache.as_ref(),
         config.strict,
         config.same_name,
         observer,
@@ -144,12 +167,27 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
         candidates,
         observer,
         threads,
+        algorithm,
+        cache.as_ref(),
         config.strict,
         config.same_name,
         &mut warnings,
     )?;
     stats.full_hash_duration = hash_start.elapsed();
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
+
+    if let (Some(cache_path), Some(cache)) = (&config.cache_path, &cache) {
+        stats.cache_hits = cache.hits();
+        stats.cache_misses = cache.misses();
+        if let Err(err) = cache.save(cache_path) {
+            if config.strict {
+                return Err(err);
+            }
+            let warning = ScanWarning::from_error(&err);
+            observer.on_event(ScanEvent::Warning(&warning));
+            warnings.push(warning);
+        }
+    }
 
     if config.verify_bytes && !groups.is_empty() {
         let verify_start = Instant::now();
@@ -378,6 +416,8 @@ pub(crate) fn find_candidates_with_options(
     fingerprint_candidates_with_options(
         same_size_files,
         threads,
+        HashAlgorithm::Blake3,
+        None,
         strict,
         same_name,
         observer,
@@ -385,9 +425,12 @@ pub(crate) fn find_candidates_with_options(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fingerprint_candidates_with_options(
     same_size_files: Vec<FileInfo>,
     threads: usize,
+    algorithm: HashAlgorithm,
+    cache: Option<&HashCache>,
     strict: bool,
     same_name: bool,
     observer: &dyn Observer,
@@ -406,7 +449,28 @@ fn fingerprint_candidates_with_options(
         || vec![0u8; FINGERPRINT_BUF_SIZE],
         |file, buf| {
             observer.on_event(ScanEvent::ProcessingFile(&file.path));
-            let fingerprint = fingerprint_file_with_buf(&file, buf)?;
+            let expected_full = file.size < SAMPLE_SIZE;
+            let cache_kind = if expected_full {
+                CacheEntryKind::FullHash
+            } else {
+                CacheEntryKind::Fingerprint
+            };
+            let cache_key = cache.and_then(|_| CacheKey::from_file(&file, algorithm, cache_kind));
+
+            if let (Some(cache), Some(key)) = (cache, cache_key)
+                && let Some(digest) = cache.get(&key)
+            {
+                let fingerprint = Fingerprint::from_cached(file.size, digest, expected_full);
+                return Ok((fingerprint, file));
+            }
+
+            let fingerprint = fingerprint_file_with_buf(&file, algorithm, buf)?;
+            if let (Some(cache), Some(key)) = (cache, cache_key)
+                && fingerprint.size() == file.size
+                && fingerprint.is_full_hash() == expected_full
+            {
+                cache.insert(key, fingerprint.partial_hash());
+            }
             Ok((fingerprint, file))
         },
     )?;
@@ -441,13 +505,25 @@ pub(crate) fn find_duplicates(
     threads: usize,
 ) -> DedupResult<Vec<DuplicateGroup>> {
     let mut warnings = Vec::new();
-    find_duplicates_with_options(candidates, observer, threads, true, false, &mut warnings)
+    find_duplicates_with_options(
+        candidates,
+        observer,
+        threads,
+        HashAlgorithm::Blake3,
+        None,
+        true,
+        false,
+        &mut warnings,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_duplicates_with_options(
     candidates: Vec<CandidateGroup>,
     observer: &dyn Observer,
     threads: usize,
+    algorithm: HashAlgorithm,
+    cache: Option<&HashCache>,
     strict: bool,
     same_name: bool,
     warnings: &mut Vec<ScanWarning>,
@@ -481,12 +557,28 @@ pub(crate) fn find_duplicates_with_options(
             || vec![0u8; HASH_BUF_SIZE],
             |file, buf| {
                 observer.on_event(ScanEvent::ProcessingFile(&file.path));
-                let hash = hash_file_with_buf(&file.path, buf)?;
+                let cache_key = cache
+                    .and_then(|_| CacheKey::from_file(&file, algorithm, CacheEntryKind::FullHash));
+
+                if let (Some(cache), Some(key)) = (cache, cache_key)
+                    && let Some(digest) = cache.get(&key)
+                {
+                    return Ok((digest, file));
+                }
+
+                let (hash, bytes_read) =
+                    hash_file_with_buf_and_algorithm(&file.path, algorithm, buf)?;
+                if let (Some(cache), Some(key)) = (cache, cache_key)
+                    && bytes_read == file.size
+                {
+                    cache.insert(key, hash);
+                }
                 Ok((hash, file))
             },
         )?;
 
-        let mut duplicates: HashMap<(Hash, Option<OsString>), Vec<FileInfo>> = HashMap::new();
+        let mut duplicates: HashMap<(ContentHash, Option<OsString>), Vec<FileInfo>> =
+            HashMap::new();
         for (hash, file) in hashed {
             let name_key = if same_name {
                 file.path.file_name().map(std::ffi::OsStr::to_os_string)
@@ -1178,9 +1270,17 @@ mod tests {
             is_full_hash: false,
         }];
         let mut warnings = Vec::new();
-        let dups =
-            find_duplicates_with_options(candidates, &NoopObserver, 4, false, false, &mut warnings)
-                .unwrap();
+        let dups = find_duplicates_with_options(
+            candidates,
+            &NoopObserver,
+            4,
+            HashAlgorithm::Blake3,
+            None,
+            false,
+            false,
+            &mut warnings,
+        )
+        .unwrap();
 
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].files.len(), 2);

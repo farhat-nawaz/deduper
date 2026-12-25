@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime};
 
 use deduper::{
     Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DirMatchScope, DuplicateGroup,
-    FileFilter, FileIdentity, FileInfo, FileSize, KeepPolicy, KeepStrategy, NoopObserver,
-    PathPattern, Phase, PlanManifest, ScanConfig, ScanEvent, SkipReason, SortBy,
-    execute_deletion_plan, execute_plan, parse_time_spec, plan_deletion,
+    FileFilter, FileIdentity, FileInfo, FileSize, HashAlgorithm, HashCache, KeepPolicy,
+    KeepStrategy, NoopObserver, PathPattern, Phase, PlanManifest, ScanConfig, ScanEvent,
+    SkipReason, SortBy, execute_deletion_plan, execute_plan, parse_time_spec, plan_deletion,
     plan_deletion_with_strategy,
 };
 use tempfile::tempdir;
@@ -26,6 +26,7 @@ fn fake_file(name: &str, size: u64, secs_since_epoch: u64, ino: u64) -> FileInfo
         size,
         modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs_since_epoch),
         created: None,
+        ctime: None,
         identity: FileIdentity { dev: 1, ino },
         root_index: 0,
         is_reference: false,
@@ -1175,4 +1176,86 @@ fn scan_report_populates_stage_candidate_counts_in_stats() {
     assert_eq!(report.stats.discovered_files, 4);
     assert_eq!(report.stats.size_candidates, 2);
     assert_eq!(report.stats.fingerprint_candidates, 2);
+}
+
+#[test]
+fn scan_supports_blake3_sha256_and_xxh3_across_small_and_large_files() {
+    let dir = tempdir().unwrap();
+    // Small duplicates (< 192 KiB)
+    write_file(dir.path(), "small_1.bin", b"small dup content");
+    write_file(dir.path(), "small_2.bin", b"small dup content");
+    // Large duplicates (> 192 KiB) plus a same-size file differing only in the unsampled gap
+    let base = vec![0x33u8; 300 * 1024];
+    let mut gap_diff = base.clone();
+    gap_diff[70 * 1024] = 0x99;
+    write_file(dir.path(), "large_1.bin", &base);
+    write_file(dir.path(), "large_2.bin", &base);
+    write_file(dir.path(), "large_diff.bin", &gap_diff);
+
+    for algo in [
+        HashAlgorithm::Blake3,
+        HashAlgorithm::Sha256,
+        HashAlgorithm::Xxh3,
+    ] {
+        let report = Deduper::new(ScanConfig::new(dir.path()).with_hash_algorithm(algo))
+            .scan()
+            .unwrap();
+        assert_eq!(report.groups.len(), 2, "algo {algo} should find 2 groups");
+        assert_eq!(report.groups[0].files.len(), 2);
+        assert_eq!(report.groups[1].files.len(), 2);
+    }
+}
+
+#[test]
+fn persistent_hash_cache_accelerates_warm_scans_invalidates_on_change_and_handles_corruption() {
+    let dir = tempdir().unwrap();
+    let cache_dir = tempdir().unwrap();
+    let cache_path = cache_dir.path().join("deduper.cache");
+
+    // Mix of small (< 192 KiB) and large (> 192 KiB) duplicates to exercise both
+    // fingerprint and full-hash cache slots.
+    let large = vec![0x5Au8; 250 * 1024];
+    write_file(dir.path(), "small_a.bin", b"hello cache");
+    write_file(dir.path(), "small_b.bin", b"hello cache");
+    write_file(dir.path(), "large_a.bin", &large);
+    write_file(dir.path(), "large_b.bin", &large);
+
+    // Cold scan: all lookups miss and populate the cache file on disk.
+    let cfg = ScanConfig::new(dir.path()).with_cache_path(&cache_path);
+    let cold = Deduper::new(cfg.clone()).scan().unwrap();
+    assert_eq!(cold.groups.len(), 2);
+    assert_eq!(cold.stats.cache_hits, 0);
+    assert_eq!(cold.stats.cache_misses, 6); // 2 small (fp/full) + 2 large fp + 2 large full
+    assert!(cache_path.exists());
+    assert_eq!(HashCache::load(&cache_path).unwrap().len(), 6);
+
+    // Warm scan: every lookup hits with zero misses.
+    let warm = Deduper::new(cfg.clone()).scan().unwrap();
+    assert_eq!(warm.groups.len(), 2);
+    assert_eq!(warm.stats.cache_hits, 6);
+    assert_eq!(warm.stats.cache_misses, 0);
+
+    // Switching algorithm misses (never reuses BLAKE3 digests for SHA-256).
+    let sha_report = Deduper::new(cfg.clone().with_hash_algorithm(HashAlgorithm::Sha256))
+        .scan()
+        .unwrap();
+    assert_eq!(sha_report.groups.len(), 2);
+    assert_eq!(sha_report.stats.cache_hits, 0);
+    assert_eq!(sha_report.stats.cache_misses, 6);
+
+    // Modifying one small duplicate invalidates its cache entry and removes the duplicate match.
+    std::fs::write(dir.path().join("small_b.bin"), b"HELLO CACHE").unwrap();
+    let after_edit = Deduper::new(cfg.clone()).scan().unwrap();
+    assert_eq!(after_edit.groups.len(), 1);
+    assert!(after_edit.stats.cache_misses >= 1);
+
+    // Corrupt cache file: non-strict warns and recovers; strict fails.
+    std::fs::write(&cache_path, b"corrupt cache bytes").unwrap();
+    let recovered = Deduper::new(cfg.clone()).scan().unwrap();
+    assert_eq!(recovered.groups.len(), 1);
+    assert_eq!(recovered.warnings.len(), 1);
+
+    std::fs::write(&cache_path, b"corrupt cache bytes").unwrap();
+    let strict_err = Deduper::new(cfg.with_strict(true)).scan().unwrap_err();
+    assert!(matches!(strict_err, DedupError::CacheIo { .. }));
 }

@@ -1,38 +1,46 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 
-use blake3::{Hash, Hasher};
-
+use crate::config::HashAlgorithm;
 use crate::error::{DedupError, DedupResult};
 use crate::fs::FileInfo;
+use crate::hash::{ContentHash, ContentHasher};
 
 // chunk of 64 KiB
 const CHUNK_SIZE: u64 = 64 * 1024;
 // sample size of 192 KiB total
-const SAMPLE_SIZE: u64 = 3 * CHUNK_SIZE;
+pub(crate) const SAMPLE_SIZE: u64 = 3 * CHUNK_SIZE;
 
 /// Scratch buffer size (64 KiB) required by [`fingerprint_file_with_buf`].
 pub(crate) const FINGERPRINT_BUF_SIZE: usize = CHUNK_SIZE as usize;
 
 /// A cheap, content-based fingerprint used to group candidate duplicates.
 ///
-/// The fingerprint consists of the file size and a BLAKE3 hash of
-/// 64 KiB samples from the start, middle, and end of sufficiently
-/// large files. For files smaller than 192 KiB, the entire file is hashed
-/// and [`Fingerprint::is_full_hash`] returns `true`.
+/// The fingerprint consists of the file size and a hash of 64 KiB samples
+/// from the start, middle, and end of sufficiently large files. For files
+/// smaller than 192 KiB, the entire file is hashed and
+/// [`Fingerprint::is_full_hash`] returns `true`.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct Fingerprint {
     size: u64,
-    partial_hash: Hash,
+    partial_hash: ContentHash,
     is_full: bool,
 }
 
 impl Fingerprint {
+    pub(crate) fn from_cached(size: u64, partial_hash: ContentHash, is_full: bool) -> Self {
+        Self {
+            size,
+            partial_hash,
+            is_full,
+        }
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
 
-    pub fn partial_hash(&self) -> Hash {
+    pub fn partial_hash(&self) -> ContentHash {
         self.partial_hash
     }
 
@@ -45,14 +53,22 @@ impl Fingerprint {
 }
 
 pub fn fingerprint_file(file_info: &FileInfo) -> DedupResult<Fingerprint> {
+    fingerprint_file_with_algorithm(file_info, HashAlgorithm::Blake3)
+}
+
+pub fn fingerprint_file_with_algorithm(
+    file_info: &FileInfo,
+    algorithm: HashAlgorithm,
+) -> DedupResult<Fingerprint> {
     let mut buffer = vec![0u8; FINGERPRINT_BUF_SIZE];
-    fingerprint_file_with_buf(file_info, &mut buffer)
+    fingerprint_file_with_buf(file_info, algorithm, &mut buffer)
 }
 
 /// Computes a [`Fingerprint`] using a caller-supplied scratch buffer of at
 /// least [`FINGERPRINT_BUF_SIZE`] bytes to avoid per-file heap allocations.
 pub(crate) fn fingerprint_file_with_buf(
     file_info: &FileInfo,
+    algorithm: HashAlgorithm,
     buffer: &mut [u8],
 ) -> DedupResult<Fingerprint> {
     debug_assert!(buffer.len() >= FINGERPRINT_BUF_SIZE);
@@ -72,7 +88,7 @@ pub(crate) fn fingerprint_file_with_buf(
             source,
         })?
         .len();
-    let mut hasher = Hasher::new();
+    let mut hasher = ContentHasher::new(algorithm);
     let chunk_buf = &mut buffer[..FINGERPRINT_BUF_SIZE];
 
     let (recorded_size, is_full) = if actual_size >= SAMPLE_SIZE {

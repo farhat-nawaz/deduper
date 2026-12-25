@@ -124,6 +124,11 @@ deduper <PATH>... [OPTIONS]
 | `--max-file-size <SIZE>` | Skip files larger than `SIZE` | none |
 | `--min-file-size <SIZE>` | Skip files smaller than `SIZE` | none |
 | `-j`, `--threads <N>` | Worker threads for hashing | CPU core count |
+| `--hash <ALGO>` | Content hash algorithm: `blake3`, `sha256`, `xxh3` | `blake3` |
+| `--cache[=PATH]` / `--no-cache` | Enable persistent on-disk hash cache keyed by `(dev, ino, size, mtime, ctime)` (default `~/.cache/deduper/hashes.cache`), or disable cache from config | off |
+| `--config <FILE>` / `--no-config` | Load a specific TOML config file, or ignore `~/.config/deduper/config.toml` and `.deduper.toml` | auto-load |
+| `--generate-completions <SHELL>` | Print shell completions (`bash`, `zsh`, `fish`, `elvish`, `powershell`) to stdout | — |
+| `--generate-man` | Print roff man page (`deduper(1)`) to stdout | — |
 | `--strict` / `--fail-fast` | Abort on the first non-fatal I/O or permission error | off (warn & continue) |
 | `--format <FMT>` | Output format: `human`, `json`, `jsonl`, `csv`, `paths`, `null` | `human` |
 | `-0`, `--null` | Shorthand for `--format null` (NUL-delimited duplicate paths for `xargs -0`) | off |

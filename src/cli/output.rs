@@ -445,6 +445,13 @@ pub fn render_verbose_stats_to<W: Write>(writer: &mut W, stats: &ScanStats) -> i
             stats.verify_bytes_duration.as_secs_f64() * 1000.0
         )?;
     }
+    if stats.cache_hits > 0 || stats.cache_misses > 0 {
+        writeln!(
+            writer,
+            "  Hash Cache:   {} hit(s), {} miss(es)",
+            stats.cache_hits, stats.cache_misses
+        )?;
+    }
     writeln!(
         writer,
         "  Total:        {:.2} ms",
@@ -510,6 +517,7 @@ mod tests {
             size,
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
             created: None,
+            ctime: None,
             identity: FileIdentity { dev: 1, ino },
             root_index: 0,
             is_reference: false,
@@ -747,6 +755,8 @@ mod tests {
             discovered_files: 100,
             size_candidates: 20,
             fingerprint_candidates: 4,
+            cache_hits: 12,
+            cache_misses: 8,
             discover_duration: Duration::from_millis(5),
             fingerprint_duration: Duration::from_millis(2),
             full_hash_duration: Duration::from_millis(10),
@@ -759,6 +769,7 @@ mod tests {
         assert!(text.contains("100 file(s)"));
         assert!(text.contains("20 size-candidate(s) -> 4 fp-candidate(s)"));
         assert!(text.contains("Verify Bytes:"));
+        assert!(text.contains("Hash Cache:   12 hit(s), 8 miss(es)"));
         assert!(text.contains("Total:"));
 
         // Zero verify_bytes_duration omits the Verify Bytes line.

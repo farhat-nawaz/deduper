@@ -29,6 +29,10 @@ pub struct ScanConfig {
     pub dir_scope: DirMatchScope,
     /// Collect and return hard-linked inode alias groups in [`crate::ScanReport`].
     pub report_hardlinks: bool,
+    /// Content hash algorithm used for fingerprinting and full-file hashing.
+    pub hash_algorithm: HashAlgorithm,
+    /// Optional path to a persistent on-disk hash cache file.
+    pub cache_path: Option<PathBuf>,
 }
 
 impl ScanConfig {
@@ -52,6 +56,8 @@ impl ScanConfig {
             same_name: false,
             dir_scope: DirMatchScope::default(),
             report_hardlinks: false,
+            hash_algorithm: HashAlgorithm::default(),
+            cache_path: None,
         }
     }
 
@@ -117,6 +123,21 @@ impl ScanConfig {
 
     pub fn with_report_hardlinks(mut self, report_hardlinks: bool) -> Self {
         self.report_hardlinks = report_hardlinks;
+        self
+    }
+
+    pub fn with_hash_algorithm(mut self, hash_algorithm: HashAlgorithm) -> Self {
+        self.hash_algorithm = hash_algorithm;
+        self
+    }
+
+    pub fn with_cache_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cache_path = Some(path.into());
+        self
+    }
+
+    pub fn without_cache(mut self) -> Self {
+        self.cache_path = None;
         self
     }
 
@@ -186,6 +207,68 @@ pub enum DirMatchScope {
     SameDirOnly,
     /// Only report duplicates spanning at least two distinct parent directories.
     CrossDirOnly,
+}
+
+/// Hash algorithm used for content fingerprinting and full-file hashing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashAlgorithm {
+    /// BLAKE3 (256-bit, cryptographic, SIMD-accelerated). Default.
+    #[default]
+    Blake3,
+    /// SHA-256 (256-bit, cryptographic, widely standardized).
+    Sha256,
+    /// XXH3-128 (128-bit, non-cryptographic, extremely fast).
+    Xxh3,
+}
+
+impl HashAlgorithm {
+    /// Stable 1-byte algorithm tag stored in persistent hash cache keys.
+    pub(crate) const fn id(self) -> u8 {
+        match self {
+            Self::Blake3 => 1,
+            Self::Sha256 => 2,
+            Self::Xxh3 => 3,
+        }
+    }
+
+    /// Reconstructs a [`HashAlgorithm`] from its 1-byte cache tag.
+    #[allow(dead_code)]
+    pub(crate) const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Blake3),
+            2 => Some(Self::Sha256),
+            3 => Some(Self::Xxh3),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for HashAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blake3 => f.write_str("blake3"),
+            Self::Sha256 => f.write_str("sha256"),
+            Self::Xxh3 => f.write_str("xxh3"),
+        }
+    }
+}
+
+impl FromStr for HashAlgorithm {
+    type Err = DedupError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blake3" => Ok(Self::Blake3),
+            "sha256" | "sha-256" => Ok(Self::Sha256),
+            "xxh3" | "xxh3-128" | "xxh128" => Ok(Self::Xxh3),
+            other => Err(DedupError::InvalidArgument {
+                message: format!(
+                    "unknown hash algorithm `{other}` (expected blake3, sha256, or xxh3)"
+                ),
+            }),
+        }
+    }
 }
 
 /// Criterion for ordering duplicate groups in a [`crate::DeletionPlan`].

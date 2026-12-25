@@ -7,7 +7,10 @@ use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
 fn deduper_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_deduper"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_deduper"));
+    // Isolate tests from any personal `~/.config/deduper/config.toml` on the host.
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-deduper-test-config");
+    cmd
 }
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) {
@@ -1084,4 +1087,157 @@ fn cli_sort_criteria_and_top_zero() {
     assert!(top_zero.status.success());
     let val: serde_json::Value = serde_json::from_slice(&top_zero.stdout).unwrap();
     assert!(val["groups"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_hash_algorithms_and_persistent_cache_end_to_end() {
+    let dir = tempdir().unwrap();
+    let cache_dir = tempdir().unwrap();
+    let cache_file = cache_dir.path().join("hashes.cache");
+
+    let big = vec![0x77u8; 256 * 1024];
+    write_file(dir.path(), "a.bin", &big);
+    write_file(dir.path(), "b.bin", &big);
+
+    for algo in ["blake3", "sha256", "xxh3"] {
+        let out = deduper_bin()
+            .arg(dir.path())
+            .args(["--hash", algo, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "algo {algo} failed");
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["summary"]["duplicate_groups"], 1);
+    }
+
+    // Cold run with --cache=<PATH> and -v reports cache misses.
+    let cache_arg = format!("--cache={}", cache_file.display());
+    let cold = deduper_bin()
+        .arg(dir.path())
+        .args([&cache_arg, "-v"])
+        .output()
+        .unwrap();
+    assert!(cold.status.success());
+    let cold_stderr = String::from_utf8_lossy(&cold.stderr);
+    assert!(cold_stderr.contains("Hash Cache:   0 hit(s), 4 miss(es)"));
+    assert!(cache_file.exists());
+
+    // Warm run reports 4 hits, 0 misses.
+    let warm = deduper_bin()
+        .arg(dir.path())
+        .args([&cache_arg, "-v"])
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+    let warm_stderr = String::from_utf8_lossy(&warm.stderr);
+    assert!(warm_stderr.contains("Hash Cache:   4 hit(s), 0 miss(es)"));
+}
+
+#[test]
+fn cli_config_files_global_local_precedence_and_cli_override() {
+    let work = tempdir().unwrap();
+    let xdg_dir = tempdir().unwrap();
+    let global_cfg = xdg_dir.path().join("deduper").join("config.toml");
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+
+    write_file(work.path(), "a.txt", b"dup");
+    write_file(work.path(), "b.txt", b"dup");
+    write_file(work.path(), "ignored/c.txt", b"dup");
+
+    // Global config sets format = "json", exclude_dir = ["ignored"], and check = true.
+    std::fs::write(
+        &global_cfg,
+        r#"
+format = "json"
+exclude_dir = ["ignored"]
+check = true
+"#,
+    )
+    .unwrap();
+
+    // Local `.deduper.toml` in cwd overrides `keep` while inheriting global `format` and `exclude_dir`.
+    std::fs::write(
+        work.path().join(".deduper.toml"),
+        r#"
+keep = ["alphabetical"]
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_deduper"))
+        .current_dir(work.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .arg(work.path())
+        .output()
+        .unwrap();
+    // `check = true` from global config -> exit code 2
+    assert_eq!(out.status.code(), Some(2));
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // `ignored/c.txt` excluded -> only 1 file to delete, keeper is `a.txt`
+    assert_eq!(val["summary"]["files_to_delete"], 1);
+    assert!(
+        val["groups"][0]["keeper"]
+            .as_str()
+            .unwrap()
+            .ends_with("a.txt")
+    );
+
+    // `--no-config` ignores both global and local configs -> default human output, exit 0, 2 files to delete.
+    let no_cfg = Command::new(env!("CARGO_BIN_EXE_deduper"))
+        .current_dir(work.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .arg(work.path())
+        .arg("--no-config")
+        .output()
+        .unwrap();
+    assert_eq!(no_cfg.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&no_cfg.stdout);
+    assert!(stdout.contains("Files to delete:   2"));
+
+    // Explicit `--config <FILE>` loads only that file and fails if missing.
+    let custom_cfg = work.path().join("custom.toml");
+    std::fs::write(&custom_cfg, "format = \"paths\"\n").unwrap();
+    let explicit = Command::new(env!("CARGO_BIN_EXE_deduper"))
+        .current_dir(work.path())
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .arg(work.path())
+        .args(["--config", custom_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(explicit.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(explicit.stdout).unwrap().lines().count(),
+        2
+    );
+
+    let missing_cfg = deduper_bin()
+        .arg(work.path())
+        .args(["--config", "/nonexistent/config.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_cfg.status.code(), Some(1));
+}
+
+#[test]
+fn cli_generates_shell_completions_and_man_page() {
+    for shell in ["bash", "zsh", "fish"] {
+        let out = deduper_bin()
+            .args(["--generate-completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "shell {shell} failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("deduper"),
+            "completion script for {shell} should reference deduper"
+        );
+    }
+
+    let man = deduper_bin().arg("--generate-man").output().unwrap();
+    assert!(man.status.success());
+    let roff = String::from_utf8(man.stdout).unwrap();
+    assert!(roff.contains(".TH deduper 1"));
+    assert!(roff.contains(".SH OPTIONS"));
+    assert!(roff.contains(r"\-\-hash"));
+    assert!(roff.contains(r"\-\-cache"));
 }

@@ -187,6 +187,7 @@ mod tests {
             size: 100,
             modified: SystemTime::UNIX_EPOCH,
             created: None,
+            ctime: None,
             identity: FileIdentity { dev: 1, ino },
             root_index: 0,
             is_reference: false,

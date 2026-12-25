@@ -17,6 +17,9 @@ pub struct FileInfo {
     pub modified: SystemTime,
     #[serde(default)]
     pub created: Option<SystemTime>,
+    /// Inode status change time `(secs, nanos)` captured on Unix for cache validation.
+    #[serde(default)]
+    pub ctime: Option<(i64, i64)>,
     pub identity: FileIdentity,
     /// Zero-based index of the root directory under which this file was found.
     #[serde(default)]
@@ -35,12 +38,14 @@ impl FileInfo {
             source,
         })?;
         let created = metadata.created().ok();
+        let ctime = Some((metadata.ctime(), metadata.ctime_nsec()));
 
         Ok(FileInfo {
             path,
             size: metadata.len(),
             modified,
             created,
+            ctime,
             identity: FileIdentity {
                 dev: metadata.dev(),
                 ino: metadata.ino(),

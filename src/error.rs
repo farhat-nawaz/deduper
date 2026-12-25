@@ -62,6 +62,9 @@ pub enum DedupError {
 
     #[error("failed to process plan file `{path}`: {message}")]
     PlanIo { path: PathBuf, message: String },
+
+    #[error("failed to process hash cache `{path}`: {message}")]
+    CacheIo { path: PathBuf, message: String },
 }
 
 /// A non-fatal I/O error encountered during scanning when running in
@@ -83,7 +86,8 @@ impl ScanWarning {
             DedupError::Ignore { path, source } => (path.clone(), format!("{err}: {source}")),
             DedupError::IdentityChanged { path }
             | DedupError::Action { path, .. }
-            | DedupError::PlanIo { path, .. } => (path.clone(), err.to_string()),
+            | DedupError::PlanIo { path, .. }
+            | DedupError::CacheIo { path, .. } => (path.clone(), err.to_string()),
             DedupError::InvalidArgument { message } => (PathBuf::new(), message.clone()),
         };
 
