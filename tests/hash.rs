@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use deduper::HashAlgorithm;
 use deduper::error::DedupError;
 use deduper::fs::FileInfo;
-use deduper::hash::fingerprint::fingerprint_file;
-use deduper::hash::{files_are_byte_identical, hash_file};
+use deduper::hash::fingerprint::{fingerprint_file, fingerprint_file_with_algorithm};
+use deduper::hash::{files_are_byte_identical, hash_file, hash_file_with_algorithm};
 use tempfile::{NamedTempFile, tempdir};
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> FileInfo {
@@ -261,6 +262,69 @@ fn files_are_byte_identical_detects_equal_and_differing_files() {
     assert!(files_are_byte_identical(&a.path, &b.path).unwrap());
     assert!(!files_are_byte_identical(&a.path, &c.path).unwrap());
     assert!(!files_are_byte_identical(&a.path, &d.path).unwrap());
+}
+
+#[test]
+fn hash_and_fingerprint_support_blake3_sha256_and_xxh3_for_small_and_large_files() {
+    let dir = tempdir().unwrap();
+    let small_a = write_file(dir.path(), "small_a.bin", b"identical small payload");
+    let small_b = write_file(dir.path(), "small_b.bin", b"identical small payload");
+    let small_c = write_file(dir.path(), "small_c.bin", b"different small payload");
+
+    let large_payload = pattern(0x42, 300 * 1024);
+    let mut large_diff_mid = large_payload.clone();
+    large_diff_mid[150 * 1024] ^= 0xFF;
+    let large_a = write_file(dir.path(), "large_a.bin", &large_payload);
+    let large_b = write_file(dir.path(), "large_b.bin", &large_payload);
+    let large_c = write_file(dir.path(), "large_c.bin", &large_diff_mid);
+
+    for algo in [
+        HashAlgorithm::Blake3,
+        HashAlgorithm::Sha256,
+        HashAlgorithm::Xxh3,
+    ] {
+        let expected_len = match algo {
+            HashAlgorithm::Blake3 | HashAlgorithm::Sha256 => 32,
+            HashAlgorithm::Xxh3 => 16,
+        };
+
+        let ha = hash_file_with_algorithm(&small_a.path, algo).unwrap();
+        let hb = hash_file_with_algorithm(&small_b.path, algo).unwrap();
+        let hc = hash_file_with_algorithm(&small_c.path, algo).unwrap();
+        assert_eq!(ha.as_bytes().len(), expected_len);
+        assert_eq!(ha, hb);
+        assert_ne!(ha, hc);
+
+        // Small files take the full-hash fingerprint path and match full hash directly.
+        let fp_small = fingerprint_file_with_algorithm(&small_a, algo).unwrap();
+        assert!(fp_small.is_full_hash());
+        assert_eq!(fp_small.partial_hash(), ha);
+
+        // Large files take the sampled path (`is_full_hash == false`) and full hash distinguishes middle diffs.
+        let fp_la = fingerprint_file_with_algorithm(&large_a, algo).unwrap();
+        let fp_lb = fingerprint_file_with_algorithm(&large_b, algo).unwrap();
+        let fp_lc = fingerprint_file_with_algorithm(&large_c, algo).unwrap();
+        assert!(!fp_la.is_full_hash());
+        assert_eq!(fp_la, fp_lb);
+        assert_ne!(fp_la, fp_lc);
+
+        assert_eq!(
+            hash_file_with_algorithm(&large_a.path, algo).unwrap(),
+            hash_file_with_algorithm(&large_b.path, algo).unwrap()
+        );
+        assert_ne!(
+            hash_file_with_algorithm(&large_a.path, algo).unwrap(),
+            hash_file_with_algorithm(&large_c.path, algo).unwrap()
+        );
+    }
+
+    // Distinct algorithms produce distinct digests for the same content.
+    let h_b3 = hash_file_with_algorithm(&small_a.path, HashAlgorithm::Blake3).unwrap();
+    let h_sha = hash_file_with_algorithm(&small_a.path, HashAlgorithm::Sha256).unwrap();
+    let h_xxh = hash_file_with_algorithm(&small_a.path, HashAlgorithm::Xxh3).unwrap();
+    assert_ne!(h_b3, h_sha);
+    assert_ne!(h_b3, h_xxh);
+    assert_ne!(h_sha, h_xxh);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 #[cfg(not(unix))]
 compile_error!("deduper currently supports Unix-like systems only");
 
+pub mod cache;
 pub mod config;
 pub mod error;
 pub mod events;
@@ -10,13 +11,15 @@ pub mod pattern;
 pub mod pipeline;
 pub mod plan;
 
+pub use cache::{CacheEntryKind, CacheKey, HashCache, default_cache_path};
 pub use config::{
-    Action, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, ScanConfig, SortBy,
-    TimeSpec, parse_time_spec,
+    Action, DirMatchScope, FileFilter, FileSize, HashAlgorithm, KeepPolicy, KeepStrategy,
+    ScanConfig, SortBy, TimeSpec, parse_time_spec,
 };
 pub use error::{DedupError, DedupResult, ScanWarning};
 pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
+pub use hash::ContentHash;
 pub use pattern::PathPattern;
 pub use pipeline::{DuplicateGroup, HardlinkGroup, ScanReport, ScanStats, scan};
 pub use plan::{

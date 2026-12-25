@@ -1,3 +1,4 @@
+pub mod config_file;
 pub mod output;
 pub mod progress;
 pub mod prompt;
@@ -6,9 +7,10 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use clap_complete::Shell;
 use deduper::{
-    Action, DedupError, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, PathPattern,
-    ScanConfig, SortBy, TimeSpec,
+    Action, DedupError, DirMatchScope, FileFilter, FileSize, HashAlgorithm, KeepPolicy,
+    KeepStrategy, PathPattern, ScanConfig, SortBy, TimeSpec, default_cache_path,
 };
 
 use crate::cli::output::{
@@ -19,7 +21,10 @@ use crate::cli::output::{
 #[command(name = "deduper", version, about = "Find and remove duplicate files")]
 pub struct Options {
     /// One or more root directories (or files) to scan
-    #[arg(value_name = "PATH", required_unless_present = "apply_plan")]
+    #[arg(
+        value_name = "PATH",
+        required_unless_present_any = ["apply_plan", "generate_completions", "generate_man"]
+    )]
     pub roots: Vec<PathBuf>,
 
     /// Protected reference directories: files inside are never deleted and are always preferred as keepers
@@ -90,9 +95,9 @@ pub struct Options {
     #[arg(short = '0', long = "null", conflicts_with = "format")]
     pub null_output: bool,
 
-    /// Sort order for duplicate groups
-    #[arg(long, value_enum, default_value_t = SortByArg::Reclaimable)]
-    pub sort: SortByArg,
+    /// Sort order for duplicate groups (default: reclaimable)
+    #[arg(long, value_enum)]
+    pub sort: Option<SortByArg>,
 
     /// Reverse the sort order of duplicate groups
     #[arg(long)]
@@ -118,9 +123,9 @@ pub struct Options {
     #[arg(long)]
     pub no_progress: bool,
 
-    /// When to emit ANSI color codes (respects NO_COLOR in `auto` mode)
-    #[arg(long, value_enum, default_value_t = ColorChoiceArg::Auto)]
-    pub color: ColorChoiceArg,
+    /// When to emit ANSI color codes (respects NO_COLOR in `auto` mode; default: auto)
+    #[arg(long, value_enum)]
+    pub color: Option<ColorChoiceArg>,
 
     /// Display sizes using decimal SI units (KB/MB/GB, powers of 1000)
     #[arg(long, conflicts_with = "bytes")]
@@ -190,9 +195,9 @@ pub struct Options {
     #[arg(long, conflicts_with = "same_dir_only")]
     pub cross_dir_only: bool,
 
-    /// Ordered comma-separated keep policies (earlier takes precedence, later breaks ties)
-    #[arg(long, value_enum, value_delimiter = ',', default_value = "newest")]
-    pub keep: Vec<KeepPolicyArg>,
+    /// Ordered comma-separated keep policies (earlier takes precedence, later breaks ties; default: newest)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub keep: Option<Vec<KeepPolicyArg>>,
 
     /// Prefer keeping files matching this glob (or `regex:<EXPR>`) pattern (repeatable)
     #[arg(long = "prefer-keep-pattern", value_name = "PATTERN")]
@@ -242,12 +247,72 @@ pub struct Options {
     #[arg(short = 'j', long)]
     pub threads: Option<NonZeroUsize>,
 
+    /// Content hash algorithm to use (default: blake3)
+    #[arg(long = "hash", value_enum, value_name = "ALGO")]
+    pub hash: Option<HashAlgorithmArg>,
+
+    /// Enable persistent on-disk hash cache (optionally at `--cache=PATH`)
+    #[arg(
+        long = "cache",
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true,
+        conflicts_with = "no_cache"
+    )]
+    pub cache: Option<Option<PathBuf>>,
+
+    /// Disable persistent hash cache (overrides any cache setting in config files)
+    #[arg(long, conflicts_with = "cache")]
+    pub no_cache: bool,
+
+    /// Load configuration from a specific TOML file instead of default locations
+    #[arg(long, value_name = "FILE", conflicts_with = "no_config")]
+    pub config: Option<PathBuf>,
+
+    /// Ignore `~/.config/deduper/config.toml` and `.deduper.toml`
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
+
+    /// Generate shell completions for the given shell and print to stdout
+    #[arg(
+        long,
+        value_enum,
+        value_name = "SHELL",
+        conflicts_with_all = ["roots", "apply_plan", "generate_man"]
+    )]
+    pub generate_completions: Option<Shell>,
+
+    /// Generate a roff man page for `deduper` and print to stdout
+    #[arg(
+        long,
+        conflicts_with_all = ["roots", "apply_plan", "generate_completions"]
+    )]
+    pub generate_man: bool,
+
     /// Abort immediately on the first non-fatal I/O or permission error
     #[arg(long, alias = "fail-fast")]
     pub strict: bool,
 }
 
 impl Options {
+    pub fn sort_by(&self) -> SortBy {
+        self.sort.map(Into::into).unwrap_or_default()
+    }
+
+    pub fn resolved_cache_path(&self) -> Result<Option<PathBuf>, DedupError> {
+        if self.no_cache {
+            return Ok(None);
+        }
+        match &self.cache {
+            None => Ok(None),
+            Some(None) => default_cache_path()
+                .ok_or_else(|| DedupError::InvalidArgument {
+                    message: "could not determine default cache path (HOME/XDG_CACHE_HOME not set); pass --cache=PATH".to_string(),
+                })
+                .map(Some),
+            Some(Some(path)) => Ok(Some(path.clone())),
+        }
+    }
     pub fn action(&self) -> Action {
         if self.delete {
             Action::Delete
@@ -283,7 +348,7 @@ impl Options {
         } else {
             SizeUnitMode::Binary
         };
-        let use_color = resolve_stdout_color(self.color.into());
+        let use_color = resolve_stdout_color(self.color.map(Into::into).unwrap_or_default());
 
         OutputOptions {
             format,
@@ -292,6 +357,33 @@ impl Options {
             quiet: self.quiet,
             verbose: self.verbose,
             use_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HashAlgorithmArg {
+    Blake3,
+    Sha256,
+    Xxh3,
+}
+
+impl From<HashAlgorithmArg> for HashAlgorithm {
+    fn from(value: HashAlgorithmArg) -> Self {
+        match value {
+            HashAlgorithmArg::Blake3 => HashAlgorithm::Blake3,
+            HashAlgorithmArg::Sha256 => HashAlgorithm::Sha256,
+            HashAlgorithmArg::Xxh3 => HashAlgorithm::Xxh3,
+        }
+    }
+}
+
+impl From<HashAlgorithm> for HashAlgorithmArg {
+    fn from(value: HashAlgorithm) -> Self {
+        match value {
+            HashAlgorithm::Blake3 => HashAlgorithmArg::Blake3,
+            HashAlgorithm::Sha256 => HashAlgorithmArg::Sha256,
+            HashAlgorithm::Xxh3 => HashAlgorithmArg::Xxh3,
         }
     }
 }
@@ -401,6 +493,8 @@ impl TryFrom<Options> for ScanConfig {
 
     fn try_from(options: Options) -> Result<Self, Self::Error> {
         let action = options.action();
+        let cache_path = options.resolved_cache_path()?;
+        let hash_algorithm = options.hash.map(Into::into).unwrap_or_default();
 
         let mut include_patterns = Vec::new();
         for g in &options.include_globs {
@@ -437,7 +531,12 @@ impl TryFrom<Options> for ScanConfig {
             modified_before: options.modified_before.map(TimeSpec::into_system_time),
         };
 
-        let policies: Vec<KeepPolicy> = options.keep.into_iter().map(Into::into).collect();
+        let policies: Vec<KeepPolicy> = options
+            .keep
+            .unwrap_or_else(|| vec![KeepPolicyArg::Newest])
+            .into_iter()
+            .map(Into::into)
+            .collect();
         let prefer_keep_patterns: Vec<PathPattern> = options
             .prefer_keep_patterns
             .iter()
@@ -471,8 +570,12 @@ impl TryFrom<Options> for ScanConfig {
             .with_prune_empty_dirs(options.prune_empty_dirs)
             .with_same_name(options.same_name)
             .with_dir_scope(dir_scope)
-            .with_report_hardlinks(options.report_hardlinks);
+            .with_report_hardlinks(options.report_hardlinks)
+            .with_hash_algorithm(hash_algorithm);
 
+        if let Some(cache_path) = cache_path {
+            config = config.with_cache_path(cache_path);
+        }
         if let Some(threads) = options.threads {
             config = config.with_threads(threads.get());
         }
@@ -620,7 +723,7 @@ mod tests {
         assert!(out.verbose);
         assert!(!out.quiet);
         assert!(out.use_color);
-        assert_eq!(SortBy::from(opts.sort), SortBy::Count);
+        assert_eq!(opts.sort_by(), SortBy::Count);
         assert!(opts.reverse);
         assert_eq!(opts.top, Some(5));
         assert!(opts.no_progress);
@@ -725,5 +828,60 @@ mod tests {
             Options::try_parse_from(["deduper", "/tmp", "--prefer-delete-pattern", "regex:[bad"])
                 .unwrap();
         assert!(ScanConfig::try_from(bad_pat).is_err());
+    }
+
+    #[test]
+    fn parses_hash_cache_config_completions_and_man_flags() {
+        // --hash + --cache=PATH
+        let opts = Options::try_parse_from([
+            "deduper",
+            "/tmp",
+            "--hash",
+            "sha256",
+            "--cache=/var/tmp/deduper.cache",
+        ])
+        .unwrap();
+        let cfg: ScanConfig = opts.try_into().unwrap();
+        assert_eq!(cfg.hash_algorithm, HashAlgorithm::Sha256);
+        assert_eq!(
+            cfg.cache_path.as_deref(),
+            Some(std::path::Path::new("/var/tmp/deduper.cache"))
+        );
+
+        // --cache without `=PATH` does not swallow the positional root path
+        let bare_cache = Options::try_parse_from(["deduper", "--cache", "/tmp"]).unwrap();
+        assert_eq!(bare_cache.roots, vec![PathBuf::from("/tmp")]);
+        assert_eq!(bare_cache.cache, Some(None));
+
+        // --hash xxh3 + --no-cache
+        let xxh =
+            Options::try_parse_from(["deduper", "/tmp", "--hash", "xxh3", "--no-cache"]).unwrap();
+        let cfg: ScanConfig = xxh.try_into().unwrap();
+        assert_eq!(cfg.hash_algorithm, HashAlgorithm::Xxh3);
+        assert!(cfg.cache_path.is_none());
+
+        // --generate-completions and --generate-man do not require PATH
+        let comp = Options::try_parse_from(["deduper", "--generate-completions", "zsh"]).unwrap();
+        assert_eq!(comp.generate_completions, Some(Shell::Zsh));
+
+        let man = Options::try_parse_from(["deduper", "--generate-man"]).unwrap();
+        assert!(man.generate_man);
+
+        // Mutual exclusions
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--cache", "--no-cache"]).is_err());
+        assert!(
+            Options::try_parse_from(["deduper", "/tmp", "--config", "a.toml", "--no-config"])
+                .is_err()
+        );
+        assert!(
+            Options::try_parse_from([
+                "deduper",
+                "--generate-completions",
+                "bash",
+                "--generate-man"
+            ])
+            .is_err()
+        );
+        assert!(Options::try_parse_from(["deduper", "/tmp", "--hash", "md5"]).is_err());
     }
 }
