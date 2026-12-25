@@ -418,3 +418,96 @@ fn cli_composable_keep_and_prefer_delete_pattern() {
     assert!(dir.path().join("photo.jpg").exists());
     assert!(!dir.path().join("photo (1).jpg").exists());
 }
+
+#[test]
+fn cli_include_ext_glob_and_regex_filters() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "IMG_1.jpg", b"jpg dup");
+    write_file(dir.path(), "IMG_2.jpg", b"jpg dup");
+    write_file(dir.path(), "doc_1.txt", b"txt dup");
+    write_file(dir.path(), "doc_2.txt", b"txt dup");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--include-ext", "jpg", "--regex", r"IMG_\d+"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Duplicate Groups:  1"));
+    assert!(stdout.contains("IMG_1.jpg"));
+    assert!(!stdout.contains("doc_1.txt"));
+}
+
+#[test]
+fn cli_same_name_and_dir_scope_flags() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "d1/same.txt", b"dup payload");
+    write_file(dir.path(), "d2/same.txt", b"dup payload");
+    write_file(dir.path(), "d1/other_name.txt", b"dup payload");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--same-name", "--cross-dir-only"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Duplicate Groups:  1"));
+    assert!(stdout.contains("Files to delete:   1"));
+    assert!(!stdout.contains("other_name.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_report_hardlinks_outputs_hardlink_section() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "orig.bin", b"shared inode");
+    std::fs::hard_link(dir.path().join("orig.bin"), dir.path().join("link.bin")).unwrap();
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .arg("--report-hardlinks")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Duplicate Groups:  0"));
+    assert!(stdout.contains("Hardlink Groups"));
+    assert!(stdout.contains("orig.bin"));
+    assert!(stdout.contains("link.bin"));
+}
+
+#[test]
+fn cli_respect_gitignore_skips_ignored_duplicates() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), ".gitignore", b"*.bak\n");
+    write_file(dir.path(), "a.bak", b"ignored dup");
+    write_file(dir.path(), "b.bak", b"ignored dup");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .arg("--respect-gitignore")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Duplicate Groups:  0"));
+}
+
+#[test]
+fn cli_max_depth_limits_scan_depth() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "top.txt", b"deep dup");
+    write_file(dir.path(), "sub/deep/nested.txt", b"deep dup");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args(["--max-depth", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Duplicate Groups:  0"));
+}

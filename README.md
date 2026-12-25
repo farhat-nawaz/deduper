@@ -105,11 +105,22 @@ deduper <PATH>... [OPTIONS]
 | `--verify-bytes` | Full byte-for-byte comparison after hash matches (paranoid mode) | off |
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
 | `--include-empty` | Include 0-byte (empty) files in duplicate detection | off |
+| `--respect-gitignore` / `--no-ignore` | Honor (or disable) `.gitignore` / `.ignore` rules | off |
+| `--max-depth <N>` / `--min-depth <N>` | Limit directory traversal depth | none |
+| `-x`, `--one-file-system` | Do not cross filesystem/mount boundaries | off |
+| `-L`, `--follow-symlinks` | Follow symbolic links (with cycle detection) | off |
+| `--report-hardlinks` | List hard-linked inode alias groups separately | off |
+| `--modified-after <TIME>` / `--modified-before <TIME>` | Filter by modification time/age (`30d`, `24h`, `2025-01-01`) | none |
+| `--same-name` | Only match duplicates sharing the exact same filename | off |
+| `--same-dir-only` / `--cross-dir-only` | Restrict matches to within the same dir or across different dirs | any |
 | `--keep <POLICY,...>` | Comma-separated tie-breaker policies (`newest`, `oldest`, `newest-created`, `oldest-created`, `shortest-path`, `longest-path`, `shallowest`, `deepest`, `shortest-name`, `longest-name`, `alphabetical`, `reverse-alphabetical`, `first-root`, `last-root`) | `newest` |
 | `--prefer-keep-pattern <PAT>` | Prefer keeping paths matching a glob (or `regex:<EXPR>`) pattern (repeatable) | none |
 | `--prefer-delete-pattern <PAT>` | Prefer deleting paths matching a glob (or `regex:<EXPR>`) pattern (repeatable) | none |
+| `--include-ext <a,b,c>` | Comma-separated allowlist of extensions to include (leading `.` optional) | all |
 | `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip (leading `.` optional) | none |
 | `--exclude-dir <a,b,c>` | Comma-separated list of directory names to skip | none |
+| `--include <GLOB>` / `--exclude <GLOB>` | Glob path allowlist / denylist (repeatable) | none |
+| `--regex <PAT>` / `--exclude-regex <PAT>` | Regular expression path allowlist / denylist (repeatable) | none |
 | `--max-file-size <SIZE>` | Skip files larger than `SIZE` | none |
 | `--min-file-size <SIZE>` | Skip files smaller than `SIZE` | none |
 | `-j`, `--threads <N>` | Worker threads for hashing | CPU core count |

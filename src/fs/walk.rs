@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use ignore::WalkBuilder;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::FileFilter;
@@ -24,9 +25,34 @@ pub(crate) fn find_files_with_warnings(
     observer: &dyn Observer,
     warnings: &mut Vec<ScanWarning>,
 ) -> DedupResult<Vec<FileInfo>> {
+    if criteria.respect_gitignore {
+        walk_with_ignore(root, criteria, strict, observer, warnings)
+    } else {
+        walk_with_walkdir(root, criteria, strict, observer, warnings)
+    }
+}
+
+fn walk_with_walkdir(
+    root: &Path,
+    criteria: &FileFilter,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
+) -> DedupResult<Vec<FileInfo>> {
+    let mut walker = WalkDir::new(root)
+        .follow_links(criteria.follow_symlinks)
+        .same_file_system(criteria.one_file_system);
+
+    if let Some(min_depth) = criteria.min_depth {
+        walker = walker.min_depth(min_depth);
+    }
+    if let Some(max_depth) = criteria.max_depth {
+        walker = walker.max_depth(max_depth);
+    }
+
     let mut files = Vec::new();
 
-    for entry in WalkDir::new(root)
+    for entry in walker
         .into_iter()
         .filter_entry(|entry| should_descend(entry, criteria))
     {
@@ -56,6 +82,114 @@ pub(crate) fn find_files_with_warnings(
                     source,
                 };
                 if strict || is_root_error {
+                    return Err(err);
+                }
+                let warning = ScanWarning::from_error(&err);
+                observer.on_event(ScanEvent::Warning(&warning));
+                warnings.push(warning);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+fn walk_with_ignore(
+    root: &Path,
+    criteria: &FileFilter,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
+) -> DedupResult<Vec<FileInfo>> {
+    // Ensure nonexistent/inaccessible root is always a fatal error.
+    if let Err(source) = std::fs::metadata(root) {
+        return Err(DedupError::Metadata {
+            path: root.to_path_buf(),
+            source,
+        });
+    }
+
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(!criteria.include_hidden_files)
+        .git_ignore(true)
+        .ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(false)
+        .follow_links(criteria.follow_symlinks)
+        .same_file_system(criteria.one_file_system)
+        .max_depth(criteria.max_depth);
+
+    let exclude_dirs = criteria.exclude_dirs.clone();
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            let dir_name = entry.file_name().to_string_lossy();
+            return !exclude_dirs.iter().any(|dir| dir == dir_name.as_ref());
+        }
+        true
+    });
+
+    let mut files = Vec::new();
+    for entry in builder.build() {
+        match entry {
+            Ok(entry) => {
+                if let Some(min_depth) = criteria.min_depth
+                    && entry.depth() < min_depth
+                {
+                    continue;
+                }
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let path = entry.path();
+                if !passes_path_filters(path, criteria) {
+                    continue;
+                }
+                let metadata = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(source) => {
+                        let err = DedupError::Ignore {
+                            path: path.to_path_buf(),
+                            source,
+                        };
+                        if strict {
+                            return Err(err);
+                        }
+                        let warning = ScanWarning::from_error(&err);
+                        observer.on_event(ScanEvent::Warning(&warning));
+                        warnings.push(warning);
+                        continue;
+                    }
+                };
+                if !passes_metadata_filters(&metadata, criteria) {
+                    continue;
+                }
+                match FileInfo::from_metadata(entry.into_path(), &metadata) {
+                    Ok(file) => {
+                        observer.on_event(ScanEvent::ProcessingFile(&file.path));
+                        files.push(file);
+                    }
+                    Err(err) => {
+                        if strict {
+                            return Err(err);
+                        }
+                        let warning = ScanWarning::from_error(&err);
+                        observer.on_event(ScanEvent::Warning(&warning));
+                        warnings.push(warning);
+                    }
+                }
+            }
+            Err(source) => {
+                let err = DedupError::Ignore {
+                    path: root.to_path_buf(),
+                    source,
+                };
+                if strict {
                     return Err(err);
                 }
                 let warning = ScanWarning::from_error(&err);
@@ -113,8 +247,38 @@ fn kept_metadata(
         return Ok(None);
     }
 
-    if !criteria.include_hidden_files && is_hidden(path) {
+    if !passes_path_filters(path, criteria) {
         return Ok(None);
+    }
+
+    let metadata = entry.metadata().map_err(|source| DedupError::WalkDir {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if !passes_metadata_filters(&metadata, criteria) {
+        return Ok(None);
+    }
+
+    Ok(Some(metadata))
+}
+
+fn passes_path_filters(path: &Path, criteria: &FileFilter) -> bool {
+    if !criteria.include_hidden_files && is_hidden(path) {
+        return false;
+    }
+
+    if !criteria.include_extensions.is_empty() {
+        let matches_included = path.extension().is_some_and(|ext| {
+            let ext = ext.to_string_lossy();
+            criteria
+                .include_extensions
+                .iter()
+                .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
+        });
+        if !matches_included {
+            return false;
+        }
     }
 
     if path.extension().is_some_and(|ext| {
@@ -124,28 +288,56 @@ fn kept_metadata(
             .iter()
             .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
     }) {
-        return Ok(None);
+        return false;
     }
 
-    let metadata = entry.metadata().map_err(|source| DedupError::WalkDir {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    if !criteria.include_patterns.is_empty()
+        && !criteria.include_patterns.iter().any(|p| p.matches(path))
+    {
+        return false;
+    }
+
+    if criteria.exclude_patterns.iter().any(|p| p.matches(path)) {
+        return false;
+    }
+
+    true
+}
+
+fn passes_metadata_filters(metadata: &std::fs::Metadata, criteria: &FileFilter) -> bool {
     let len = metadata.len();
 
     if !criteria.include_empty_files && len == 0 {
-        return Ok(None);
+        return false;
     }
 
     if criteria.max_file_size.is_some_and(|max| len > max.bytes()) {
-        return Ok(None);
+        return false;
     }
 
     if criteria.min_file_size.is_some_and(|min| len < min.bytes()) {
-        return Ok(None);
+        return false;
     }
 
-    Ok(Some(metadata))
+    if criteria.modified_after.is_some() || criteria.modified_before.is_some() {
+        let Ok(modified) = metadata.modified() else {
+            return false;
+        };
+        if criteria
+            .modified_after
+            .is_some_and(|after| modified < after)
+        {
+            return false;
+        }
+        if criteria
+            .modified_before
+            .is_some_and(|before| modified > before)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn is_hidden(path: &Path) -> bool {

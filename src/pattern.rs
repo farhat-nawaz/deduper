@@ -28,22 +28,24 @@ impl PartialEq for PathPattern {
 impl Eq for PathPattern {}
 
 impl PathPattern {
+    /// Parses a pattern string: `regex:<EXPR>` compiles as a regular expression;
+    /// all other strings compile as glob patterns.
     pub fn parse(raw: &str) -> DedupResult<Self> {
+        let trimmed = raw.trim();
+        if let Some(expr) = trimmed.strip_prefix("regex:") {
+            Self::parse_regex(expr)
+        } else {
+            Self::parse_glob(trimmed)
+        }
+    }
+
+    /// Compiles a glob pattern (`*`, `?`, `**`, `[abc]`). Patterns containing `/`
+    /// match against the full path; patterns without `/` match against the filename.
+    pub fn parse_glob(raw: &str) -> DedupResult<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(DedupError::InvalidArgument {
                 message: "pattern cannot be empty".to_string(),
-            });
-        }
-
-        if let Some(expr) = trimmed.strip_prefix("regex:") {
-            let regex = Regex::new(expr).map_err(|err| DedupError::InvalidArgument {
-                message: format!("invalid regex pattern `{expr}`: {err}"),
-            })?;
-            return Ok(Self {
-                raw: trimmed.to_string(),
-                match_full_path: true,
-                regex,
             });
         }
 
@@ -56,6 +58,26 @@ impl PathPattern {
         Ok(Self {
             raw: trimmed.to_string(),
             match_full_path,
+            regex,
+        })
+    }
+
+    /// Compiles a regular expression matched against the full path.
+    pub fn parse_regex(expr: &str) -> DedupResult<Self> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err(DedupError::InvalidArgument {
+                message: "regex pattern cannot be empty".to_string(),
+            });
+        }
+
+        let regex = Regex::new(trimmed).map_err(|err| DedupError::InvalidArgument {
+            message: format!("invalid regex pattern `{trimmed}`: {err}"),
+        })?;
+
+        Ok(Self {
+            raw: format!("regex:{trimmed}"),
+            match_full_path: true,
             regex,
         })
     }

@@ -1,4 +1,4 @@
-use deduper::{Action, DeletionPlan, ExecutionReport, SkipReason};
+use deduper::{Action, DeletionPlan, ExecutionReport, HardlinkGroup, SkipReason};
 
 fn plan_verb(action: &Action) -> &'static str {
     match action {
@@ -53,6 +53,25 @@ pub fn render_plan(plan: &DeletionPlan, action: &Action, warning_count: usize) {
     );
     if warning_count > 0 {
         println!("  Skipped (errors):  {warning_count}");
+    }
+}
+
+pub fn render_hardlinks(hardlinks: &[HardlinkGroup]) {
+    if hardlinks.is_empty() {
+        return;
+    }
+
+    println!("\nHardlink Groups (same inode, 0 B reclaimable):");
+    for group in hardlinks {
+        println!(
+            "  Inode {}:{} ({}):",
+            group.identity.dev,
+            group.identity.ino,
+            format_size(group.size)
+        );
+        for path in &group.paths {
+            println!("    LINK    {}", path.display());
+        }
     }
 }
 

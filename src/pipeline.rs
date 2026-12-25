@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use blake3::Hash;
 
-use crate::config::ScanConfig;
+use crate::config::{DirMatchScope, ScanConfig};
 use crate::error::{DedupError, DedupResult, ScanWarning};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::{FileIdentity, FileInfo, walk::find_files_with_warnings};
@@ -24,10 +25,19 @@ pub struct DuplicateGroup {
     pub files: Vec<FileInfo>,
 }
 
+/// A group of paths pointing to the exact same underlying inode (hard links).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardlinkGroup {
+    pub identity: FileIdentity,
+    pub size: u64,
+    pub paths: Vec<PathBuf>,
+}
+
 /// Result of running the read-only duplicate detection pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub groups: Vec<DuplicateGroup>,
+    pub hardlinks: Vec<HardlinkGroup>,
     pub warnings: Vec<ScanWarning>,
 }
 
@@ -86,14 +96,29 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
     }
     observer.on_event(ScanEvent::PhaseFinished(Phase::Discover));
 
+    let mut hardlinks = Vec::new();
     observer.on_event(ScanEvent::PhaseStarted(Phase::Fingerprint));
-    let candidates =
-        find_candidates_with_warnings(files, threads, config.strict, observer, &mut warnings)?;
+    let candidates = find_candidates_with_options(
+        files,
+        threads,
+        config.strict,
+        config.same_name,
+        config.report_hardlinks,
+        observer,
+        &mut hardlinks,
+        &mut warnings,
+    )?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::Fingerprint));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::FullHash));
-    let mut groups =
-        find_duplicates_with_warnings(candidates, observer, threads, config.strict, &mut warnings)?;
+    let mut groups = find_duplicates_with_options(
+        candidates,
+        observer,
+        threads,
+        config.strict,
+        config.same_name,
+        &mut warnings,
+    )?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
 
     if config.verify_bytes && !groups.is_empty() {
@@ -102,7 +127,59 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
         observer.on_event(ScanEvent::PhaseFinished(Phase::VerifyBytes));
     }
 
-    Ok(ScanReport { groups, warnings })
+    groups = apply_dir_scope(groups, config.dir_scope);
+
+    Ok(ScanReport {
+        groups,
+        hardlinks,
+        warnings,
+    })
+}
+
+fn apply_dir_scope(groups: Vec<DuplicateGroup>, scope: DirMatchScope) -> Vec<DuplicateGroup> {
+    match scope {
+        DirMatchScope::Any => groups,
+        DirMatchScope::SameDirOnly => {
+            let mut scoped = Vec::new();
+            for group in groups {
+                let mut by_parent: HashMap<Option<PathBuf>, Vec<FileInfo>> = HashMap::new();
+                for file in group.files {
+                    let parent = file.path.parent().map(std::path::Path::to_path_buf);
+                    by_parent.entry(parent).or_default().push(file);
+                }
+                for (_, mut sub) in by_parent {
+                    if sub.len() > 1 {
+                        sub.sort_by(|a, b| a.path.cmp(&b.path));
+                        scoped.push(DuplicateGroup { files: sub });
+                    }
+                }
+            }
+            sort_duplicate_groups(&mut scoped);
+            scoped
+        }
+        DirMatchScope::CrossDirOnly => {
+            let mut scoped: Vec<DuplicateGroup> = groups
+                .into_iter()
+                .filter(|group| {
+                    let parents: HashSet<Option<&std::path::Path>> =
+                        group.files.iter().map(|f| f.path.parent()).collect();
+                    parents.len() > 1
+                })
+                .collect();
+            sort_duplicate_groups(&mut scoped);
+            scoped
+        }
+    }
+}
+
+fn sort_duplicate_groups(groups: &mut [DuplicateGroup]) {
+    groups.sort_by(|a, b| {
+        let reclaim_a = (a.files.len().saturating_sub(1) as u64).saturating_mul(a.files[0].size);
+        let reclaim_b = (b.files.len().saturating_sub(1) as u64).saturating_mul(b.files[0].size);
+        Reverse(reclaim_a)
+            .cmp(&Reverse(reclaim_b))
+            .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+    });
 }
 
 fn verify_groups_byte_for_byte(
@@ -163,20 +240,68 @@ fn verify_groups_byte_for_byte(
     Ok(verified)
 }
 
-/// Stage 0: Deduplicates hard links by inode and discards files with a unique
-/// byte size in memory before performing any file I/O.
-pub(crate) fn filter_same_size_candidates(files: Vec<FileInfo>) -> Vec<FileInfo> {
+/// Stage 0: Deduplicates hard links by inode (optionally recording hardlink
+/// alias groups) and discards files with a unique size (or `(size, name)` when
+/// `same_name` is set) in memory before performing any file I/O.
+pub(crate) fn filter_same_size_candidates(
+    files: Vec<FileInfo>,
+    same_name: bool,
+    report_hardlinks: bool,
+    hardlinks: &mut Vec<HardlinkGroup>,
+) -> Vec<FileInfo> {
     let mut seen_identities: HashSet<FileIdentity> = HashSet::with_capacity(files.len());
-    let mut by_size: HashMap<u64, Vec<FileInfo>> = HashMap::new();
+    let mut inode_aliases: HashMap<FileIdentity, (u64, Vec<PathBuf>)> = if report_hardlinks {
+        HashMap::with_capacity(files.len())
+    } else {
+        HashMap::new()
+    };
+    let mut by_key: HashMap<(u64, Option<OsString>), Vec<FileInfo>> = HashMap::new();
 
     for file in files {
+        if report_hardlinks {
+            let entry = inode_aliases
+                .entry(file.identity)
+                .or_insert_with(|| (file.size, Vec::new()));
+            if !entry.1.contains(&file.path) {
+                entry.1.push(file.path.clone());
+            }
+        }
         if !seen_identities.insert(file.identity) {
             continue;
         }
-        by_size.entry(file.size).or_default().push(file);
+        let name_key = if same_name {
+            file.path.file_name().map(std::ffi::OsStr::to_os_string)
+        } else {
+            None
+        };
+        by_key.entry((file.size, name_key)).or_default().push(file);
     }
 
-    by_size
+    if report_hardlinks {
+        let mut collected: Vec<HardlinkGroup> = inode_aliases
+            .into_iter()
+            .filter_map(|(identity, (size, mut paths))| {
+                if paths.len() > 1 {
+                    paths.sort();
+                    Some(HardlinkGroup {
+                        identity,
+                        size,
+                        paths,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        collected.sort_by(|a, b| {
+            Reverse(a.size)
+                .cmp(&Reverse(b.size))
+                .then_with(|| a.paths[0].cmp(&b.paths[0]))
+        });
+        hardlinks.extend(collected);
+    }
+
+    by_key
         .into_values()
         .filter(|bucket| bucket.len() > 1)
         .flatten()
@@ -189,23 +314,32 @@ pub(crate) fn find_candidates(
     threads: usize,
 ) -> DedupResult<Vec<CandidateGroup>> {
     let mut warnings = Vec::new();
-    find_candidates_with_warnings(
+    let mut hardlinks = Vec::new();
+    find_candidates_with_options(
         files,
         threads,
         true,
+        false,
+        false,
         &crate::events::NoopObserver,
+        &mut hardlinks,
         &mut warnings,
     )
 }
 
-pub(crate) fn find_candidates_with_warnings(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_candidates_with_options(
     files: Vec<FileInfo>,
     threads: usize,
     strict: bool,
+    same_name: bool,
+    report_hardlinks: bool,
     observer: &dyn Observer,
+    hardlinks: &mut Vec<HardlinkGroup>,
     warnings: &mut Vec<ScanWarning>,
 ) -> DedupResult<Vec<CandidateGroup>> {
-    let same_size_files = filter_same_size_candidates(files);
+    let same_size_files =
+        filter_same_size_candidates(files, same_name, report_hardlinks, hardlinks);
     if same_size_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -224,15 +358,23 @@ pub(crate) fn find_candidates_with_warnings(
         },
     )?;
 
-    let mut fingerprints: HashMap<Fingerprint, Vec<FileInfo>> = HashMap::new();
+    let mut fingerprints: HashMap<(Fingerprint, Option<OsString>), Vec<FileInfo>> = HashMap::new();
     for (fingerprint, file) in fingerprinted {
-        fingerprints.entry(fingerprint).or_default().push(file);
+        let name_key = if same_name {
+            file.path.file_name().map(std::ffi::OsStr::to_os_string)
+        } else {
+            None
+        };
+        fingerprints
+            .entry((fingerprint, name_key))
+            .or_default()
+            .push(file);
     }
 
     fingerprints.retain(|_, paths| paths.len() > 1);
     Ok(fingerprints
         .into_iter()
-        .map(|(fp, files)| CandidateGroup {
+        .map(|((fp, _), files)| CandidateGroup {
             files,
             is_full_hash: fp.is_full_hash(),
         })
@@ -246,14 +388,15 @@ pub(crate) fn find_duplicates(
     threads: usize,
 ) -> DedupResult<Vec<DuplicateGroup>> {
     let mut warnings = Vec::new();
-    find_duplicates_with_warnings(candidates, observer, threads, true, &mut warnings)
+    find_duplicates_with_options(candidates, observer, threads, true, false, &mut warnings)
 }
 
-pub(crate) fn find_duplicates_with_warnings(
+pub(crate) fn find_duplicates_with_options(
     candidates: Vec<CandidateGroup>,
     observer: &dyn Observer,
     threads: usize,
     strict: bool,
+    same_name: bool,
     warnings: &mut Vec<ScanWarning>,
 ) -> DedupResult<Vec<DuplicateGroup>> {
     let mut confirmed = Vec::new();
@@ -290,9 +433,14 @@ pub(crate) fn find_duplicates_with_warnings(
             },
         )?;
 
-        let mut duplicates: HashMap<Hash, Vec<FileInfo>> = HashMap::new();
+        let mut duplicates: HashMap<(Hash, Option<OsString>), Vec<FileInfo>> = HashMap::new();
         for (hash, file) in hashed {
-            duplicates.entry(hash).or_default().push(file);
+            let name_key = if same_name {
+                file.path.file_name().map(std::ffi::OsStr::to_os_string)
+            } else {
+                None
+            };
+            duplicates.entry((hash, name_key)).or_default().push(file);
         }
 
         duplicates.retain(|_, paths| paths.len() > 1);
@@ -306,13 +454,7 @@ pub(crate) fn find_duplicates_with_warnings(
     for group in &mut confirmed {
         group.files.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    confirmed.sort_by(|a, b| {
-        let reclaim_a = (a.files.len().saturating_sub(1) as u64).saturating_mul(a.files[0].size);
-        let reclaim_b = (b.files.len().saturating_sub(1) as u64).saturating_mul(b.files[0].size);
-        Reverse(reclaim_a)
-            .cmp(&Reverse(reclaim_b))
-            .then_with(|| a.files[0].path.cmp(&b.files[0].path))
-    });
+    sort_duplicate_groups(&mut confirmed);
 
     Ok(confirmed)
 }

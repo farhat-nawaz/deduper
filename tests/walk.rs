@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use deduper::PathPattern;
 use deduper::config::FileFilter;
 use deduper::error::DedupError;
 use deduper::fs::FileInfo;
@@ -157,6 +159,7 @@ fn all_filters_combine_with_and_semantics() {
         include_empty_files: false,
         min_file_size: Some("100b".parse().unwrap()),
         max_file_size: Some("1000b".parse().unwrap()),
+        ..FileFilter::default()
     };
 
     let result = find_files(dir.path(), &filter).unwrap();
@@ -380,4 +383,146 @@ fn file_replaced_by_symlink_fails_identity_check() {
         Err(DedupError::IdentityChanged { .. })
     ));
     assert!(dup.symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+// ====================================================================
+// 4. Advanced traversal & filtering
+// ====================================================================
+
+#[test]
+fn include_ext_restricts_results_to_allowlisted_extensions() {
+    let dir = tempdir().unwrap();
+    let jpg = write_file(dir.path(), "photo.JPG", b"img");
+    let png = write_file(dir.path(), "icon.png", b"img");
+    write_file(dir.path(), "notes.txt", b"txt");
+    write_file(dir.path(), "Makefile", b"make");
+
+    let filter = FileFilter {
+        include_extensions: vec![".jpg".into(), "png".into()],
+        ..FileFilter::default()
+    };
+    let result = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(result), vec![png, jpg]);
+}
+
+#[test]
+fn include_and_exclude_glob_and_regex_patterns_filter_paths() {
+    let dir = tempdir().unwrap();
+    let keep = write_file(dir.path(), "IMG_001.jpg", b"a");
+    write_file(dir.path(), "IMG_002_thumb.jpg", b"b");
+    write_file(dir.path(), "notes.txt", b"c");
+
+    let filter = FileFilter {
+        include_patterns: vec![PathPattern::parse_regex(r"IMG_\d+").unwrap()],
+        exclude_patterns: vec![PathPattern::parse_glob("*_thumb.*").unwrap()],
+        ..FileFilter::default()
+    };
+    let result = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(result), vec![keep]);
+}
+
+#[test]
+fn min_depth_and_max_depth_bound_traversal() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "d1.txt", b"1");
+    let sub = make_dir(dir.path(), "sub");
+    let d2 = write_file(&sub, "d2.txt", b"2");
+    let deep = make_dir(&sub, "deep");
+    write_file(&deep, "d3.txt", b"3");
+
+    let filter = FileFilter {
+        min_depth: Some(2),
+        max_depth: Some(2),
+        ..FileFilter::default()
+    };
+    let result = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(result), vec![d2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_symlinks_traverses_linked_files_and_dirs() {
+    let outside = tempdir().unwrap();
+    let external_file = write_file(outside.path(), "external.txt", b"outside");
+    let external_dir = make_dir(outside.path(), "ext_dir");
+    write_file(&external_dir, "nested.txt", b"nested");
+
+    let scan = tempdir().unwrap();
+    let link_file = scan.path().join("linked.txt");
+    let link_dir = scan.path().join("linked_dir");
+    std::os::unix::fs::symlink(&external_file, &link_file).unwrap();
+    std::os::unix::fs::symlink(&external_dir, &link_dir).unwrap();
+
+    // Default skips symlinks.
+    assert!(
+        find_files(scan.path(), &FileFilter::default())
+            .unwrap()
+            .is_empty()
+    );
+
+    // With follow_symlinks, both linked file and linked directory contents are found.
+    let filter = FileFilter {
+        follow_symlinks: true,
+        ..FileFilter::default()
+    };
+    let found = find_files(scan.path(), &filter).unwrap();
+    assert_eq!(
+        sorted_paths(found),
+        vec![link_file, link_dir.join("nested.txt")]
+    );
+}
+
+#[test]
+fn respect_gitignore_honors_gitignore_rules() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), ".gitignore", b"*.ignored\nbuild/\n");
+    let kept = write_file(dir.path(), "keep.txt", b"keep");
+    write_file(dir.path(), "skip.ignored", b"skip");
+    let build = make_dir(dir.path(), "build");
+    write_file(&build, "artifact.txt", b"art");
+
+    // Default does not apply .gitignore.
+    assert_eq!(
+        find_files(dir.path(), &FileFilter::default())
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // With respect_gitignore, ignored files and dirs are skipped.
+    let filter = FileFilter {
+        respect_gitignore: true,
+        ..FileFilter::default()
+    };
+    let found = find_files(dir.path(), &filter).unwrap();
+    assert_eq!(sorted_paths(found), vec![kept]);
+}
+
+#[test]
+fn modified_after_and_modified_before_filter_by_mtime() {
+    let dir = tempdir().unwrap();
+    let file = write_file(dir.path(), "now.txt", b"content");
+    let now = SystemTime::now();
+
+    let too_new = FileFilter {
+        modified_after: Some(now + Duration::from_secs(3600)),
+        ..FileFilter::default()
+    };
+    assert!(find_files(dir.path(), &too_new).unwrap().is_empty());
+
+    let too_old = FileFilter {
+        modified_before: Some(now - Duration::from_secs(3600)),
+        ..FileFilter::default()
+    };
+    assert!(find_files(dir.path(), &too_old).unwrap().is_empty());
+
+    let matching = FileFilter {
+        modified_after: Some(now - Duration::from_secs(60)),
+        modified_before: Some(now + Duration::from_secs(60)),
+        ..FileFilter::default()
+    };
+    assert_eq!(
+        sorted_paths(find_files(dir.path(), &matching).unwrap()),
+        vec![file]
+    );
 }

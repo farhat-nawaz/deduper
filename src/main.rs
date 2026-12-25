@@ -3,7 +3,7 @@ mod cli;
 use clap::Parser;
 use deduper::{Action, Deduper, PlanManifest, ScanConfig, execute_plan};
 
-use crate::cli::output::{render_execution, render_plan};
+use crate::cli::output::{render_execution, render_hardlinks, render_plan};
 use crate::cli::progress::TerminalObserver;
 use crate::cli::prompt::{confirm_action, select_plan_interactively};
 
@@ -19,30 +19,33 @@ fn main() -> anyhow::Result<()> {
 
     let observer = TerminalObserver::new();
 
-    let (roots, plan, warning_count, effective_action) = if let Some(plan_path) = apply_plan_path {
-        let manifest = PlanManifest::load_json(&plan_path)?;
-        let action = if requested_action.is_mutating() || output_script_path.is_some() {
-            requested_action
+    let (roots, plan, hardlinks, warning_count, effective_action) =
+        if let Some(plan_path) = apply_plan_path {
+            let manifest = PlanManifest::load_json(&plan_path)?;
+            let action = if requested_action.is_mutating() || output_script_path.is_some() {
+                requested_action
+            } else {
+                Action::Delete
+            };
+            (manifest.roots, manifest.plan, Vec::new(), 0, action)
         } else {
-            Action::Delete
-        };
-        (manifest.roots, manifest.plan, 0, action)
-    } else {
-        let config: ScanConfig = options.try_into()?;
-        let roots = config.roots.clone();
-        let deduper = Deduper::new(config).with_observer(&observer);
+            let config: ScanConfig = options.try_into()?;
+            let roots = config.roots.clone();
+            let deduper = Deduper::new(config).with_observer(&observer);
 
-        let report = deduper.scan()?;
-        let warning_count = report.warnings.len();
-        let plan = if interactive {
-            select_plan_interactively(report.groups)?
-        } else {
-            deduper.plan(report)
+            let report = deduper.scan()?;
+            let warning_count = report.warnings.len();
+            let hardlinks = report.hardlinks.clone();
+            let plan = if interactive {
+                select_plan_interactively(report.groups)?
+            } else {
+                deduper.plan(report)
+            };
+            (roots, plan, hardlinks, warning_count, requested_action)
         };
-        (roots, plan, warning_count, requested_action)
-    };
 
     render_plan(&plan, &effective_action, warning_count);
+    render_hardlinks(&hardlinks);
 
     let mut wrote_artifact = false;
     if let Some(export_path) = export_plan_path {
