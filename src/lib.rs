@@ -11,14 +11,14 @@ pub mod pipeline;
 pub mod plan;
 
 pub use config::{
-    Action, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, ScanConfig, TimeSpec,
-    parse_time_spec,
+    Action, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, ScanConfig, SortBy,
+    TimeSpec, parse_time_spec,
 };
 pub use error::{DedupError, DedupResult, ScanWarning};
 pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
 pub use pattern::PathPattern;
-pub use pipeline::{DuplicateGroup, HardlinkGroup, ScanReport, scan};
+pub use pipeline::{DuplicateGroup, HardlinkGroup, ScanReport, ScanStats, scan};
 pub use plan::{
     DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, PLAN_MANIFEST_VERSION,
     PlanManifest, SkipReason, SkippedFile, execute_deletion_plan, execute_plan, plan_deletion,

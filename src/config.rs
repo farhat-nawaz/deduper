@@ -188,6 +188,22 @@ pub enum DirMatchScope {
     CrossDirOnly,
 }
 
+/// Criterion for ordering duplicate groups in a [`crate::DeletionPlan`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortBy {
+    /// Order by total reclaimable space descending (largest waste first).
+    #[default]
+    Reclaimable,
+    /// Order by individual file size descending.
+    Size,
+    /// Order by number of copies in the group descending.
+    Count,
+    /// Order alphabetically by keeper path ascending.
+    Path,
+    /// Order by keeper modification timestamp descending (newest first).
+    Mtime,
+}
+
 /// Criteria used to include or exclude files and directories during traversal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileFilter {

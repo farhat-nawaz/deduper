@@ -747,3 +747,341 @@ fn cli_rejects_conflicting_flags_and_handles_zero_duplicates_delete_without_prom
     assert!(!String::from_utf8_lossy(&no_dups.stdout).contains("Aborted"));
     assert!(dir.path().join("only_unique.txt").exists());
 }
+
+#[test]
+fn cli_machine_readable_formats_json_jsonl_csv_paths_and_null() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"format payload");
+    write_file(dir.path(), "b with space.txt", b"format payload");
+
+    // JSON
+    let json_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--keep", "alphabetical", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["summary"]["duplicate_groups"], 1);
+    assert_eq!(parsed["summary"]["files_to_delete"], 1);
+    assert_eq!(
+        parsed["groups"][0]["to_delete"].as_array().unwrap().len(),
+        1
+    );
+
+    // JSONL
+    let jsonl_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--keep", "alphabetical", "--format", "jsonl"])
+        .output()
+        .unwrap();
+    assert!(jsonl_out.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&jsonl_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 1);
+    let line_json: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert!(line_json["keeper"].as_str().unwrap().ends_with("a.txt"));
+
+    // CSV
+    let csv_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--keep", "alphabetical", "--format", "csv"])
+        .output()
+        .unwrap();
+    assert!(csv_out.status.success());
+    let csv_text = String::from_utf8(csv_out.stdout).unwrap();
+    assert!(csv_text.starts_with("group,action,size_bytes,path\n"));
+    assert!(csv_text.contains("1,KEEP,14,"));
+    assert!(csv_text.contains("1,DELETE,14,"));
+
+    // Paths (only to_delete, not keeper)
+    let paths_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--keep", "alphabetical", "--format", "paths"])
+        .output()
+        .unwrap();
+    assert!(paths_out.status.success());
+    let paths_text = String::from_utf8(paths_out.stdout).unwrap();
+    assert_eq!(paths_text.lines().count(), 1);
+    assert!(paths_text.trim().ends_with("b with space.txt"));
+
+    // Null (-0)
+    let null_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--keep", "alphabetical", "-0"])
+        .output()
+        .unwrap();
+    assert!(null_out.status.success());
+    assert!(null_out.stdout.ends_with(b"\0"));
+    let stripped = &null_out.stdout[..null_out.stdout.len() - 1];
+    assert!(
+        std::str::from_utf8(stripped)
+            .unwrap()
+            .ends_with("b with space.txt")
+    );
+}
+
+#[test]
+fn cli_sort_reverse_top_and_summary_only() {
+    let dir = tempdir().unwrap();
+    // Small group: 2 copies of 10 bytes (reclaimable 10)
+    write_file(dir.path(), "a_small_1.bin", &[1u8; 10]);
+    write_file(dir.path(), "a_small_2.bin", &[1u8; 10]);
+    // Big group: 2 copies of 500 bytes (reclaimable 500)
+    write_file(dir.path(), "z_big_1.bin", &[2u8; 500]);
+    write_file(dir.path(), "z_big_2.bin", &[2u8; 500]);
+
+    // `--sort reclaimable --top 1` shows only the big group.
+    let top_big = deduper_bin()
+        .arg(dir.path())
+        .args(["--sort", "reclaimable", "--top", "1", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(top_big.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&top_big.stdout).unwrap();
+    assert_eq!(val["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(val["groups"][0]["reclaimable_bytes"], 500);
+
+    // `--sort reclaimable --reverse --top 1` shows only the small group.
+    let top_small = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--sort",
+            "reclaimable",
+            "--reverse",
+            "--top",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(top_small.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&top_small.stdout).unwrap();
+    assert_eq!(val["groups"][0]["reclaimable_bytes"], 10);
+
+    // `--summary-only` prints SUMMARY without group entries.
+    let summary_out = deduper_bin()
+        .arg(dir.path())
+        .arg("--summary-only")
+        .output()
+        .unwrap();
+    assert!(summary_out.status.success());
+    let stdout = String::from_utf8_lossy(&summary_out.stdout);
+    assert!(stdout.contains("SUMMARY:"));
+    assert!(stdout.contains("Duplicate Groups:  2"));
+    assert!(!stdout.contains("Duplicate Group:"));
+}
+
+#[test]
+fn cli_si_bytes_color_verbose_quiet_and_no_progress_flags() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.bin", &[7u8; 1500]);
+    write_file(dir.path(), "b.bin", &[7u8; 1500]);
+
+    // --si prints 1.50 KB
+    let si_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--si", "--no-progress"])
+        .output()
+        .unwrap();
+    assert!(si_out.status.success());
+    assert!(String::from_utf8_lossy(&si_out.stdout).contains("1.50 KB"));
+
+    // --bytes prints 1500 B
+    let bytes_out = deduper_bin()
+        .arg(dir.path())
+        .arg("--bytes")
+        .output()
+        .unwrap();
+    assert!(bytes_out.status.success());
+    assert!(String::from_utf8_lossy(&bytes_out.stdout).contains("1500 B"));
+
+    // --color always emits ANSI codes; --color never omits them
+    let color_on = deduper_bin()
+        .arg(dir.path())
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&color_on.stdout).contains("\x1b[32m"));
+
+    let color_off = deduper_bin()
+        .arg(dir.path())
+        .args(["--color", "never"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&color_off.stdout).contains("\x1b["));
+
+    // -v prints Scan Stats to stderr
+    let verbose_out = deduper_bin().arg(dir.path()).arg("-v").output().unwrap();
+    assert!(verbose_out.status.success());
+    assert!(String::from_utf8_lossy(&verbose_out.stderr).contains("Scan Stats:"));
+
+    // -q suppresses human stdout completely, but still outputs machine-readable JSON
+    let quiet_human = deduper_bin().arg(dir.path()).arg("-q").output().unwrap();
+    assert!(quiet_human.status.success());
+    assert!(quiet_human.stdout.is_empty());
+
+    let quiet_json = deduper_bin()
+        .arg(dir.path())
+        .args(["-q", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(quiet_json.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&quiet_json.stdout).unwrap();
+    assert_eq!(val["summary"]["duplicate_groups"], 1);
+}
+
+#[test]
+fn cli_check_exit_code_returns_zero_when_clean_and_two_when_duplicates_found() {
+    let clean_dir = tempdir().unwrap();
+    write_file(clean_dir.path(), "unique_1.txt", b"one");
+    write_file(clean_dir.path(), "unique_2.txt", b"two");
+
+    let clean_out = deduper_bin()
+        .arg(clean_dir.path())
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(clean_out.status.code(), Some(0));
+
+    let dup_dir = tempdir().unwrap();
+    write_file(dup_dir.path(), "a.txt", b"dup");
+    write_file(dup_dir.path(), "b.txt", b"dup");
+
+    let dup_out = deduper_bin()
+        .arg(dup_dir.path())
+        .arg("--exit-code")
+        .output()
+        .unwrap();
+    assert_eq!(dup_out.status.code(), Some(2));
+
+    // Runtime error still returns exit code 1 (distinct from 2).
+    let missing_out = deduper_bin()
+        .arg(dup_dir.path().join("does_not_exist"))
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(1));
+}
+
+#[test]
+fn cli_json_with_delete_keeps_stdout_valid_json_and_color_always_overrides_no_color() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"same");
+    write_file(dir.path(), "b.txt", b"same");
+
+    // NO_COLOR=1 with --color auto emits no ANSI; --color always overrides NO_COLOR=1.
+    let auto_no_color = deduper_bin()
+        .arg(dir.path())
+        .env("NO_COLOR", "1")
+        .args(["--color", "auto"])
+        .output()
+        .unwrap();
+    assert!(auto_no_color.status.success());
+    assert!(!String::from_utf8_lossy(&auto_no_color.stdout).contains("\x1b["));
+
+    let always_with_no_color = deduper_bin()
+        .arg(dir.path())
+        .env("NO_COLOR", "1")
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+    assert!(always_with_no_color.status.success());
+    assert!(String::from_utf8_lossy(&always_with_no_color.stdout).contains("\x1b[32m"));
+
+    // --format json --delete --yes deletes duplicate without mixing human text into JSON stdout.
+    let del_json = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--format",
+            "json",
+            "--delete",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(del_json.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&del_json.stdout).unwrap();
+    assert_eq!(val["summary"]["files_to_delete"], 1);
+    assert!(dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn cli_sort_criteria_and_top_zero() {
+    let dir = tempdir().unwrap();
+    // 3 copies of 10 bytes (path a_*) -> count=3, size=10, reclaimable=20
+    write_file(dir.path(), "a1.bin", &[1u8; 10]);
+    write_file(dir.path(), "a2.bin", &[1u8; 10]);
+    write_file(dir.path(), "a3.bin", &[1u8; 10]);
+    // 2 copies of 100 bytes (path z_*) -> count=2, size=100, reclaimable=100
+    write_file(dir.path(), "z1.bin", &[2u8; 100]);
+    write_file(dir.path(), "z2.bin", &[2u8; 100]);
+
+    let by_count = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--sort",
+            "count",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(by_count.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&by_count.stdout).unwrap();
+    assert_eq!(val["groups"][0]["file_size"], 10);
+
+    let by_size = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--sort",
+            "size",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(by_size.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&by_size.stdout).unwrap();
+    assert_eq!(val["groups"][0]["file_size"], 100);
+
+    let by_path = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "alphabetical",
+            "--sort",
+            "path",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(by_path.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&by_path.stdout).unwrap();
+    assert!(
+        val["groups"][0]["keeper"]
+            .as_str()
+            .unwrap()
+            .ends_with("a1.bin")
+    );
+
+    let top_zero = deduper_bin()
+        .arg(dir.path())
+        .args(["--top", "0", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(top_zero.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&top_zero.stdout).unwrap();
+    assert!(val["groups"].as_array().unwrap().is_empty());
+}
