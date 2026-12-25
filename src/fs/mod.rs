@@ -15,7 +15,15 @@ pub struct FileInfo {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
+    #[serde(default)]
+    pub created: Option<SystemTime>,
     pub identity: FileIdentity,
+    /// Zero-based index of the root directory under which this file was found.
+    #[serde(default)]
+    pub root_index: usize,
+    /// Whether this file belongs to a protected reference directory (`--reference`).
+    #[serde(default)]
+    pub is_reference: bool,
 }
 
 impl FileInfo {
@@ -26,15 +34,19 @@ impl FileInfo {
             path: path.clone(),
             source,
         })?;
+        let created = metadata.created().ok();
 
         Ok(FileInfo {
             path,
             size: metadata.len(),
             modified,
+            created,
             identity: FileIdentity {
                 dev: metadata.dev(),
                 ino: metadata.ino(),
             },
+            root_index: 0,
+            is_reference: false,
         })
     }
 }

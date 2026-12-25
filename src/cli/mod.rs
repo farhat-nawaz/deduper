@@ -6,14 +6,20 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use deduper::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
+use deduper::{
+    Action, DedupError, FileFilter, FileSize, KeepPolicy, KeepStrategy, PathPattern, ScanConfig,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "deduper", version, about = "Find and remove duplicate files")]
 pub struct Options {
-    /// Root directory to scan
-    #[arg(required_unless_present = "apply_plan")]
-    pub root_dir: Option<PathBuf>,
+    /// One or more root directories (or files) to scan
+    #[arg(value_name = "PATH", required_unless_present = "apply_plan")]
+    pub roots: Vec<PathBuf>,
+
+    /// Protected reference directories: files inside are never deleted and are always preferred as keepers
+    #[arg(long = "reference", alias = "keep-in", value_name = "DIR")]
+    pub reference_dirs: Vec<PathBuf>,
 
     /// Permanently delete duplicate files
     #[arg(long, group = "action")]
@@ -56,7 +62,7 @@ pub struct Options {
     pub export_plan: Option<PathBuf>,
 
     /// Load and execute a previously exported JSON plan file
-    #[arg(long, value_name = "FILE", conflicts_with = "root_dir")]
+    #[arg(long, value_name = "FILE", conflicts_with = "roots")]
     pub apply_plan: Option<PathBuf>,
 
     /// Write a reviewable POSIX shell script instead of executing directly
@@ -79,9 +85,17 @@ pub struct Options {
     #[arg(long)]
     pub include_empty: bool,
 
-    /// Which file to keep from a duplicate group
-    #[arg(long, value_enum, default_value_t = KeepPolicyArg::Newest)]
-    pub keep: KeepPolicyArg,
+    /// Ordered comma-separated keep policies (earlier takes precedence, later breaks ties)
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "newest")]
+    pub keep: Vec<KeepPolicyArg>,
+
+    /// Prefer keeping files matching this glob (or `regex:<EXPR>`) pattern (repeatable)
+    #[arg(long = "prefer-keep-pattern", value_name = "PATTERN")]
+    pub prefer_keep_patterns: Vec<String>,
+
+    /// Prefer deleting files matching this glob (or `regex:<EXPR>`) pattern (repeatable)
+    #[arg(long = "prefer-delete-pattern", value_name = "PATTERN")]
+    pub prefer_delete_patterns: Vec<String>,
 
     /// Comma separated list of extensions to be ignored
     #[arg(long, value_delimiter = ',')]
@@ -132,10 +146,22 @@ impl Options {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KeepPolicyArg {
     Newest,
     Oldest,
+    NewestCreated,
+    OldestCreated,
+    ShortestPath,
+    LongestPath,
+    Shallowest,
+    Deepest,
+    ShortestName,
+    LongestName,
+    Alphabetical,
+    ReverseAlphabetical,
+    FirstRoot,
+    LastRoot,
 }
 
 impl From<KeepPolicyArg> for KeepPolicy {
@@ -143,12 +169,26 @@ impl From<KeepPolicyArg> for KeepPolicy {
         match value {
             KeepPolicyArg::Newest => KeepPolicy::Newest,
             KeepPolicyArg::Oldest => KeepPolicy::Oldest,
+            KeepPolicyArg::NewestCreated => KeepPolicy::NewestCreated,
+            KeepPolicyArg::OldestCreated => KeepPolicy::OldestCreated,
+            KeepPolicyArg::ShortestPath => KeepPolicy::ShortestPath,
+            KeepPolicyArg::LongestPath => KeepPolicy::LongestPath,
+            KeepPolicyArg::Shallowest => KeepPolicy::Shallowest,
+            KeepPolicyArg::Deepest => KeepPolicy::Deepest,
+            KeepPolicyArg::ShortestName => KeepPolicy::ShortestName,
+            KeepPolicyArg::LongestName => KeepPolicy::LongestName,
+            KeepPolicyArg::Alphabetical => KeepPolicy::Alphabetical,
+            KeepPolicyArg::ReverseAlphabetical => KeepPolicy::ReverseAlphabetical,
+            KeepPolicyArg::FirstRoot => KeepPolicy::FirstRoot,
+            KeepPolicyArg::LastRoot => KeepPolicy::LastRoot,
         }
     }
 }
 
-impl From<Options> for ScanConfig {
-    fn from(options: Options) -> Self {
+impl TryFrom<Options> for ScanConfig {
+    type Error = DedupError;
+
+    fn try_from(options: Options) -> Result<Self, Self::Error> {
         let action = options.action();
         let filter = FileFilter {
             exclude_extensions: options.exclude_ext.unwrap_or_default(),
@@ -159,9 +199,26 @@ impl From<Options> for ScanConfig {
             min_file_size: options.min_file_size,
         };
 
-        let mut config = ScanConfig::new(options.root_dir.unwrap_or_default())
+        let policies: Vec<KeepPolicy> = options.keep.into_iter().map(Into::into).collect();
+        let prefer_keep_patterns: Vec<PathPattern> = options
+            .prefer_keep_patterns
+            .iter()
+            .map(|p| PathPattern::parse(p))
+            .collect::<Result<_, _>>()?;
+        let prefer_delete_patterns: Vec<PathPattern> = options
+            .prefer_delete_patterns
+            .iter()
+            .map(|p| PathPattern::parse(p))
+            .collect::<Result<_, _>>()?;
+
+        let strategy = KeepStrategy::from_policies(policies)
+            .with_prefer_keep_patterns(prefer_keep_patterns)
+            .with_prefer_delete_patterns(prefer_delete_patterns);
+
+        let mut config = ScanConfig::from_roots(options.roots)
+            .with_reference_dirs(options.reference_dirs)
             .with_filter(filter)
-            .with_keep_policy(options.keep.into())
+            .with_keep_strategy(strategy)
             .with_action(action)
             .with_strict(options.strict)
             .with_verify_bytes(options.verify_bytes)
@@ -171,7 +228,7 @@ impl From<Options> for ScanConfig {
             config = config.with_threads(threads.get());
         }
 
-        config
+        Ok(config)
     }
 }
 
@@ -181,38 +238,61 @@ mod tests {
 
     #[test]
     fn options_map_every_field_into_scan_config() {
-        let options = Options {
-            root_dir: Some(PathBuf::from("/wherever")),
-            delete: true,
-            trash: false,
-            move_to: None,
-            hardlink: false,
-            symlink: false,
-            relative_symlinks: false,
-            reflink: false,
-            yes: true,
-            interactive: false,
-            export_plan: None,
-            apply_plan: None,
-            output_script: None,
-            prune_empty_dirs: true,
-            verify_bytes: true,
-            include_hidden_files: true,
-            include_empty: true,
-            keep: KeepPolicyArg::Oldest,
-            exclude_ext: Some(vec!["log".to_string()]),
-            exclude_dir: Some(vec!["target".to_string()]),
-            max_file_size: Some("10MiB".parse().unwrap()),
-            min_file_size: Some("1KB".parse().unwrap()),
-            threads: Some(NonZeroUsize::new(4).unwrap()),
-            strict: true,
-        };
+        let options = Options::try_parse_from([
+            "deduper",
+            "/root_a",
+            "/root_b",
+            "--reference",
+            "/photos",
+            "--keep-in",
+            "/archive",
+            "--delete",
+            "-y",
+            "--prune-empty-dirs",
+            "--verify-bytes",
+            "--include-hidden-files",
+            "--include-empty",
+            "--keep",
+            "oldest,shortest-path,alphabetical",
+            "--prefer-keep-pattern",
+            "**/originals/**",
+            "--prefer-delete-pattern",
+            "*copy*",
+            "--exclude-ext",
+            "log",
+            "--exclude-dir",
+            "target",
+            "--max-file-size",
+            "10MiB",
+            "--min-file-size",
+            "1KB",
+            "-j",
+            "4",
+            "--strict",
+        ])
+        .unwrap();
 
-        let config: ScanConfig = options.into();
+        let config: ScanConfig = options.try_into().unwrap();
 
-        assert_eq!(config.root_dir, PathBuf::from("/wherever"));
+        assert_eq!(
+            config.roots,
+            vec![PathBuf::from("/root_a"), PathBuf::from("/root_b")]
+        );
+        assert_eq!(
+            config.reference_dirs,
+            vec![PathBuf::from("/photos"), PathBuf::from("/archive")]
+        );
         assert_eq!(config.action, Action::Delete);
-        assert_eq!(config.keep, KeepPolicy::Oldest);
+        assert_eq!(
+            config.keep.policies,
+            vec![
+                KeepPolicy::Oldest,
+                KeepPolicy::ShortestPath,
+                KeepPolicy::Alphabetical,
+            ]
+        );
+        assert_eq!(config.keep.prefer_keep_patterns.len(), 1);
+        assert_eq!(config.keep.prefer_delete_patterns.len(), 1);
         assert_eq!(config.threads, Some(4));
         assert!(config.strict);
         assert!(config.verify_bytes);
@@ -228,10 +308,12 @@ mod tests {
     #[test]
     fn options_with_no_optional_filters_map_to_defaults() {
         let options = Options::try_parse_from(["deduper", "/wherever"]).unwrap();
-        let config: ScanConfig = options.into();
+        let config: ScanConfig = options.try_into().unwrap();
 
+        assert_eq!(config.roots, vec![PathBuf::from("/wherever")]);
+        assert!(config.reference_dirs.is_empty());
         assert_eq!(config.action, Action::DryRun);
-        assert_eq!(config.keep, KeepPolicy::Newest);
+        assert_eq!(config.keep, KeepStrategy::default());
         assert_eq!(config.threads, None);
         assert!(!config.strict);
         assert!(!config.verify_bytes);
@@ -279,59 +361,11 @@ mod tests {
             Action::Reflink
         );
 
-        // Mutually exclusive actions must fail to parse
         assert!(Options::try_parse_from(["deduper", "/tmp", "--delete", "--trash"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--hardlink", "--symlink"]).is_err());
-        // --relative-symlinks requires --symlink
         assert!(Options::try_parse_from(["deduper", "/tmp", "--relative-symlinks"]).is_err());
-        // --apply-plan works without root_dir, and conflicts with root_dir
         assert!(Options::try_parse_from(["deduper", "--apply-plan", "plan.json"]).is_ok());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--apply-plan", "plan.json"]).is_err());
-    }
-
-    #[test]
-    fn parses_all_cli_flags_and_comma_delimited_lists() {
-        let options = Options::try_parse_from([
-            "deduper",
-            "/tmp/scan",
-            "--delete",
-            "-y",
-            "-i",
-            "--prune-empty-dirs",
-            "--verify-bytes",
-            "--include-hidden-files",
-            "--include-empty",
-            "--keep",
-            "oldest",
-            "--exclude-ext",
-            ".mp4,iso,mov",
-            "--exclude-dir",
-            "node_modules,target",
-            "--min-file-size",
-            "1KB",
-            "--max-file-size",
-            "50MiB",
-            "-j",
-            "4",
-            "--fail-fast",
-        ])
-        .unwrap();
-
-        assert_eq!(options.root_dir, Some(PathBuf::from("/tmp/scan")));
-        assert!(options.delete);
-        assert!(options.yes);
-        assert!(options.interactive);
-        assert!(options.prune_empty_dirs);
-        assert!(options.verify_bytes);
-        assert!(options.include_hidden_files);
-        assert!(options.include_empty);
-        assert!(options.strict);
-        assert!(matches!(options.keep, KeepPolicyArg::Oldest));
-        assert_eq!(options.exclude_ext.unwrap(), vec![".mp4", "iso", "mov"]);
-        assert_eq!(options.exclude_dir.unwrap(), vec!["node_modules", "target"]);
-        assert_eq!(options.min_file_size.unwrap().bytes(), 1_000);
-        assert_eq!(options.max_file_size.unwrap().bytes(), 50 * 1_048_576);
-        assert_eq!(options.threads.unwrap().get(), 4);
     }
 
     #[test]
@@ -340,5 +374,10 @@ mod tests {
         assert!(Options::try_parse_from(["deduper", "/tmp", "--keep", "random"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--min-file-size", "500"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--threads", "0"]).is_err());
+
+        let bad_pat =
+            Options::try_parse_from(["deduper", "/tmp", "--prefer-delete-pattern", "regex:[bad"])
+                .unwrap();
+        assert!(ScanConfig::try_from(bad_pat).is_err());
     }
 }

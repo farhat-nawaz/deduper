@@ -63,35 +63,43 @@ pub fn trash_verified_file(file: &FileInfo) -> DedupResult<()> {
 }
 
 /// Computes the quarantined destination path for `file_path` under `dest_dir`,
-/// preserving its relative path under `root_dir` when possible.
-pub(crate) fn quarantine_destination(
+/// preserving its relative path under whichever root in `roots` contains it.
+pub(crate) fn quarantine_destination_in_roots(
     file_path: &Path,
-    root_dir: &Path,
+    roots: &[PathBuf],
     dest_dir: &Path,
 ) -> PathBuf {
-    let rel = file_path.strip_prefix(root_dir).ok().map(Path::to_path_buf);
-    let rel = rel.unwrap_or_else(|| {
-        file_path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(part) => Some(part),
-                _ => None,
-            })
-            .collect()
-    });
-    dest_dir.join(rel)
+    for root in roots {
+        if let Ok(rel) = file_path.strip_prefix(root) {
+            if roots.len() > 1
+                && let Some(root_name) = root.file_name()
+            {
+                return dest_dir.join(root_name).join(rel);
+            }
+            return dest_dir.join(rel);
+        }
+    }
+
+    let fallback: PathBuf = file_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    dest_dir.join(fallback)
 }
 
 /// Verifies `file` and moves it into `dest_dir`, preserving its relative
-/// path under `root_dir` and avoiding clobbering existing files.
+/// path under `roots` and avoiding clobbering existing files.
 pub fn move_verified_file(
     file: &FileInfo,
-    root_dir: &Path,
+    roots: &[PathBuf],
     dest_dir: &Path,
 ) -> DedupResult<PathBuf> {
     ensure_identity(file)?;
 
-    let desired = quarantine_destination(&file.path, root_dir, dest_dir);
+    let desired = quarantine_destination_in_roots(&file.path, roots, dest_dir);
     let target = unique_destination_path(desired);
 
     let parent = target.parent().ok_or_else(|| DedupError::Action {
@@ -263,16 +271,28 @@ pub fn replace_with_reflink(keeper: &FileInfo, file: &FileInfo) -> DedupResult<(
 }
 
 /// Removes empty ancestor directories of `removed_paths`, stopping before
-/// `stop_at` (which is never removed). Returns the sorted list of pruned dirs.
-pub fn prune_empty_dirs(removed_paths: &[PathBuf], stop_at: &Path) -> Vec<PathBuf> {
-    let stop_canon = fs::canonicalize(stop_at).unwrap_or_else(|_| stop_at.to_path_buf());
+/// any root in `stop_roots` (none of which are ever removed). Returns the
+/// sorted list of pruned directories.
+pub fn prune_empty_dirs(removed_paths: &[PathBuf], stop_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let stop_canons: Vec<PathBuf> = stop_roots
+        .iter()
+        .filter(|r| !r.as_os_str().is_empty())
+        .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+        .collect();
+    if stop_canons.is_empty() {
+        return Vec::new();
+    }
+
     let mut pruned = HashSet::new();
 
     for path in removed_paths {
         let mut current = path.parent();
         while let Some(dir) = current {
             let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            if dir_canon == stop_canon || !dir_canon.starts_with(&stop_canon) {
+            let under_some_root = stop_canons
+                .iter()
+                .any(|stop| dir_canon != *stop && dir_canon.starts_with(stop));
+            if !under_some_root {
                 break;
             }
             if fs::remove_dir(dir).is_ok() {

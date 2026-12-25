@@ -4,8 +4,9 @@ use std::time::{Duration, SystemTime};
 
 use deduper::{
     Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter,
-    FileIdentity, FileInfo, FileSize, KeepPolicy, NoopObserver, Phase, PlanManifest, ScanConfig,
-    ScanEvent, SkipReason, execute_deletion_plan, execute_plan, plan_deletion,
+    FileIdentity, FileInfo, FileSize, KeepPolicy, KeepStrategy, NoopObserver, PathPattern, Phase,
+    PlanManifest, ScanConfig, ScanEvent, SkipReason, execute_deletion_plan, execute_plan,
+    plan_deletion, plan_deletion_with_strategy,
 };
 use tempfile::tempdir;
 
@@ -23,7 +24,10 @@ fn fake_file(name: &str, size: u64, secs_since_epoch: u64, ino: u64) -> FileInfo
         path: PathBuf::from(name),
         size,
         modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs_since_epoch),
+        created: None,
         identity: FileIdentity { dev: 1, ino },
+        root_index: 0,
+        is_reference: false,
     }
 }
 
@@ -480,7 +484,8 @@ fn move_to_quarantines_files_preserving_relative_paths_and_prunes_empty_dirs() {
     let action = Action::MoveTo {
         dest_dir: quarantine.path().to_path_buf(),
     };
-    let report = execute_plan(&plan, &action, dir.path(), true, &NoopObserver).unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+    let report = execute_plan(&plan, &action, &roots, true, &NoopObserver).unwrap();
 
     assert_eq!(report.deleted_count, 1);
     assert!(keeper.path.exists());
@@ -507,7 +512,8 @@ fn hardlink_action_replaces_duplicate_with_shared_inode() {
         }],
     };
 
-    let report = execute_plan(&plan, &Action::Hardlink, dir.path(), false, &NoopObserver).unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+    let report = execute_plan(&plan, &Action::Hardlink, &roots, false, &NoopObserver).unwrap();
     assert_eq!(report.deleted_count, 1);
 
     let refreshed_dup = FileInfo::try_from(dup.path.clone()).unwrap();
@@ -529,10 +535,11 @@ fn symlink_action_supports_absolute_and_relative_symlinks() {
             to_delete: vec![dup_abs.clone()],
         }],
     };
+    let roots = vec![dir.path().to_path_buf()];
     execute_plan(
         &plan_abs,
         &Action::Symlink { relative: false },
-        dir.path(),
+        &roots,
         false,
         &NoopObserver,
     )
@@ -550,7 +557,7 @@ fn symlink_action_supports_absolute_and_relative_symlinks() {
     execute_plan(
         &plan_rel,
         &Action::Symlink { relative: true },
-        dir.path(),
+        &roots,
         false,
         &NoopObserver,
     )
@@ -575,7 +582,8 @@ fn reflink_action_clones_or_errors_cleanly_without_losing_data() {
         }],
     };
 
-    match execute_plan(&plan, &Action::Reflink, dir.path(), false, &NoopObserver) {
+    let roots = vec![dir.path().to_path_buf()];
+    match execute_plan(&plan, &Action::Reflink, &roots, false, &NoopObserver) {
         Ok(report) => {
             assert_eq!(report.deleted_count, 1);
             assert_eq!(std::fs::read(&dup.path).unwrap(), b"reflink payload");
@@ -601,14 +609,178 @@ fn plan_manifest_json_round_trips_and_script_quotes_special_filenames() {
         }],
     };
 
+    let roots = vec![dir.path().to_path_buf()];
     let manifest_path = dir.path().join("plan.json");
-    plan.export_json(dir.path(), &manifest_path).unwrap();
+    plan.export_json(&roots, &manifest_path).unwrap();
 
     let loaded = PlanManifest::load_json(&manifest_path).unwrap();
-    assert_eq!(loaded.root_dir, dir.path());
+    assert_eq!(loaded.roots, roots);
     assert_eq!(loaded.plan, plan);
 
-    let script = plan.to_shell_script(&Action::Delete, dir.path()).unwrap();
+    let script = plan.to_shell_script(&Action::Delete, &roots).unwrap();
     assert!(script.starts_with("#!/usr/bin/env sh\nset -eu\n"));
     assert!(script.contains("bob'\\''s $(rm -rf);file.txt"));
+}
+
+// ====================================================================
+// 4. Multiple roots, reference directories & expanded keep policies
+// ====================================================================
+
+#[test]
+fn scans_multiple_roots_and_respects_first_and_last_root_policies() {
+    let root_a = tempdir().unwrap();
+    let root_b = tempdir().unwrap();
+
+    let a_file = write_file(root_a.path(), "photo.jpg", b"identical multi-root payload");
+    let b_file = write_file(
+        root_b.path(),
+        "photo_copy.jpg",
+        b"identical multi-root payload",
+    );
+
+    let first_cfg =
+        ScanConfig::from_roots([root_a.path().to_path_buf(), root_b.path().to_path_buf()])
+            .with_keep_policy(KeepPolicy::FirstRoot);
+    let (first_plan, _) = Deduper::new(first_cfg).run().unwrap();
+    assert_eq!(first_plan.groups.len(), 1);
+    assert_eq!(first_plan.groups[0].keeper.path, a_file.path);
+    assert_eq!(first_plan.groups[0].to_delete[0].path, b_file.path);
+
+    let last_cfg =
+        ScanConfig::from_roots([root_a.path().to_path_buf(), root_b.path().to_path_buf()])
+            .with_keep_policy(KeepPolicy::LastRoot);
+    let (last_plan, _) = Deduper::new(last_cfg).run().unwrap();
+    assert_eq!(last_plan.groups.len(), 1);
+    assert_eq!(last_plan.groups[0].keeper.path, b_file.path);
+    assert_eq!(last_plan.groups[0].to_delete[0].path, a_file.path);
+}
+
+#[test]
+fn reference_directories_are_always_kept_and_never_deduplicated_against_themselves() {
+    let ref_dir = tempdir().unwrap();
+    let scan_dir = tempdir().unwrap();
+
+    // Two internal duplicates inside ref_dir -> must NOT produce any deletion.
+    write_file(ref_dir.path(), "internal_1.txt", b"ref only dup");
+    write_file(ref_dir.path(), "internal_2.txt", b"ref only dup");
+
+    // One file in ref_dir matching a file in scan_dir -> only scan_dir copy deleted.
+    let protected = write_file(ref_dir.path(), "master.txt", b"shared with downloads");
+    let disposable = write_file(scan_dir.path(), "downloaded.txt", b"shared with downloads");
+
+    let config = ScanConfig::new(scan_dir.path())
+        .with_reference_dirs(vec![ref_dir.path().to_path_buf()])
+        .with_keep_policy(KeepPolicy::ReverseAlphabetical)
+        .with_action(Action::Delete);
+
+    let (plan, execution) = Deduper::new(config).run().unwrap();
+    let exec = execution.unwrap();
+
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].keeper.path, protected.path);
+    assert_eq!(plan.groups[0].to_delete.len(), 1);
+    assert_eq!(plan.groups[0].to_delete[0].path, disposable.path);
+    assert_eq!(exec.deleted_count, 1);
+
+    assert!(protected.path.exists());
+    assert!(ref_dir.path().join("internal_1.txt").exists());
+    assert!(ref_dir.path().join("internal_2.txt").exists());
+    assert!(!disposable.path.exists());
+}
+
+#[test]
+fn overlapping_reference_subdirectory_is_protected_inside_scan_root() {
+    let root = tempdir().unwrap();
+    let keep_subdir = root.path().join("originals");
+
+    let protected = write_file(root.path(), "originals/keep.txt", b"overlap payload");
+    let duplicate = write_file(root.path(), "incoming/dup.txt", b"overlap payload");
+
+    let config = ScanConfig::new(root.path())
+        .with_reference_dirs(vec![keep_subdir])
+        .with_action(Action::Delete);
+
+    let (plan, _) = Deduper::new(config).run().unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].keeper.path, protected.path);
+    assert!(protected.path.exists());
+    assert!(!duplicate.path.exists());
+}
+
+#[test]
+fn expanded_keep_policies_select_expected_keepers() {
+    let mut deep_short_name = fake_file("/a/b/c/d/x.txt", 100, 1_000, 1);
+    deep_short_name.created = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(500));
+    deep_short_name.root_index = 1;
+
+    let mut shallow_long_name = fake_file("/very_long_filename_here.txt", 100, 1_000, 2);
+    shallow_long_name.created = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(900));
+    shallow_long_name.root_index = 0;
+
+    let pick = |policy: KeepPolicy| -> PathBuf {
+        let plan = plan_deletion(
+            vec![DuplicateGroup {
+                files: vec![deep_short_name.clone(), shallow_long_name.clone()],
+            }],
+            policy,
+        );
+        plan.groups[0].keeper.path.clone()
+    };
+
+    assert_eq!(pick(KeepPolicy::NewestCreated), shallow_long_name.path);
+    assert_eq!(pick(KeepPolicy::OldestCreated), deep_short_name.path);
+    assert_eq!(pick(KeepPolicy::ShortestPath), deep_short_name.path);
+    assert_eq!(pick(KeepPolicy::LongestPath), shallow_long_name.path);
+    assert_eq!(pick(KeepPolicy::Shallowest), shallow_long_name.path);
+    assert_eq!(pick(KeepPolicy::Deepest), deep_short_name.path);
+    assert_eq!(pick(KeepPolicy::ShortestName), deep_short_name.path);
+    assert_eq!(pick(KeepPolicy::LongestName), shallow_long_name.path);
+    assert_eq!(pick(KeepPolicy::Alphabetical), deep_short_name.path);
+    assert_eq!(
+        pick(KeepPolicy::ReverseAlphabetical),
+        shallow_long_name.path
+    );
+    assert_eq!(pick(KeepPolicy::FirstRoot), shallow_long_name.path);
+    assert_eq!(pick(KeepPolicy::LastRoot), deep_short_name.path);
+}
+
+#[test]
+fn composable_tie_breakers_and_pattern_preferences_work_together() {
+    // Both have the same mtime; policy chain is Oldest -> ShortestName.
+    let copy_file = fake_file("/dir/a_copy.txt", 100, 2_000, 1);
+    let clean_file = fake_file("/dir/report_final.txt", 100, 2_000, 2);
+    let orig_dir_file = fake_file("/originals/report_final_v2.txt", 100, 2_000, 3);
+
+    // Without patterns, ShortestName keeps `a_copy.txt`.
+    let by_chain = KeepStrategy::from_policies(vec![KeepPolicy::Oldest, KeepPolicy::ShortestName]);
+    let plan = plan_deletion_with_strategy(
+        vec![DuplicateGroup {
+            files: vec![copy_file.clone(), clean_file.clone()],
+        }],
+        &by_chain,
+    );
+    assert_eq!(plan.groups[0].keeper.path, copy_file.path);
+
+    // With `--prefer-delete-pattern *copy*`, `clean_file` wins over `a_copy.txt`.
+    let avoid_copy = by_chain
+        .clone()
+        .with_prefer_delete_patterns(vec![PathPattern::parse("*copy*").unwrap()]);
+    let plan = plan_deletion_with_strategy(
+        vec![DuplicateGroup {
+            files: vec![copy_file.clone(), clean_file.clone()],
+        }],
+        &avoid_copy,
+    );
+    assert_eq!(plan.groups[0].keeper.path, clean_file.path);
+
+    // With `--prefer-keep-pattern **/originals/**`, `orig_dir_file` wins over all others.
+    let prefer_originals =
+        avoid_copy.with_prefer_keep_patterns(vec![PathPattern::parse("**/originals/**").unwrap()]);
+    let plan = plan_deletion_with_strategy(
+        vec![DuplicateGroup {
+            files: vec![copy_file, clean_file, orig_dir_file.clone()],
+        }],
+        &prefer_originals,
+    );
+    assert_eq!(plan.groups[0].keeper.path, orig_dir_file.path);
 }

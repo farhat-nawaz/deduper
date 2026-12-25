@@ -77,6 +77,10 @@ pub fn select_plan_interactively_with<R: BufRead, W: Write>(
             continue;
         }
 
+        if group.files.iter().all(|f| f.is_reference) {
+            continue;
+        }
+
         let each_size = format_size(group.files[0].size);
         writeln!(
             writer,
@@ -85,7 +89,8 @@ pub fn select_plan_interactively_with<R: BufRead, W: Write>(
             total_groups
         )?;
         for (i, file) in group.files.iter().enumerate() {
-            writeln!(writer, "  [{}] {}", i + 1, file.path.display())?;
+            let tag = if file.is_reference { " [REF]" } else { "" };
+            writeln!(writer, "  [{}] {}{tag}", i + 1, file.path.display())?;
         }
 
         loop {
@@ -123,7 +128,7 @@ pub fn select_plan_interactively_with<R: BufRead, W: Write>(
                     for (idx, file) in files.drain(..).enumerate() {
                         if idx == primary_idx {
                             keeper = Some(file);
-                        } else if !keep_indices.contains(&idx) {
+                        } else if !keep_indices.contains(&idx) && !file.is_reference {
                             to_delete.push(file);
                         }
                     }
@@ -181,7 +186,10 @@ mod tests {
             path: PathBuf::from(path),
             size: 100,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
             identity: FileIdentity { dev: 1, ino },
+            root_index: 0,
+            is_reference: false,
         }
     }
 
