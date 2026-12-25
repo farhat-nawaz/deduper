@@ -22,7 +22,8 @@ impl TerminalObserver {
             Some(Phase::Discover) => "Scanning",
             Some(Phase::Fingerprint) => "Fingerprinting",
             Some(Phase::FullHash) => "Hashing",
-            Some(Phase::Execute) => "Deleting",
+            Some(Phase::VerifyBytes) => "Verifying",
+            Some(Phase::Execute) => "Applying",
             None => "Processing",
         }
     }
@@ -60,7 +61,7 @@ impl Observer for TerminalObserver {
                 let _ = writeln!(stderr, "warning: {warning}");
                 let _ = stderr.flush();
             }
-            ScanEvent::PhaseFinished(Phase::FullHash | Phase::Execute) => {
+            ScanEvent::PhaseFinished(Phase::FullHash | Phase::VerifyBytes | Phase::Execute) => {
                 if !self.is_tty {
                     return;
                 }
@@ -69,6 +70,7 @@ impl Observer for TerminalObserver {
                 let _ = stderr.flush();
             }
             ScanEvent::FileDeleted(_)
+            | ScanEvent::FileTransformed(_)
             | ScanEvent::FileSkipped { .. }
             | ScanEvent::PhaseFinished(_) => {}
         }

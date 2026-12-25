@@ -1,13 +1,37 @@
-use deduper::{DeletionPlan, ExecutionReport, SkipReason};
+use deduper::{Action, DeletionPlan, ExecutionReport, SkipReason};
 
-pub fn render_plan(plan: &DeletionPlan, warning_count: usize) {
+fn plan_verb(action: &Action) -> &'static str {
+    match action {
+        Action::DryRun | Action::Delete => "DELETE",
+        Action::Trash => "TRASH ",
+        Action::MoveTo { .. } => "MOVE  ",
+        Action::Hardlink => "HLINK ",
+        Action::Symlink { .. } => "SLINK ",
+        Action::Reflink => "RFLINK",
+    }
+}
+
+fn execution_verb(action: &Action) -> &'static str {
+    match action {
+        Action::DryRun | Action::Delete => "Removed",
+        Action::Trash => "Trashed",
+        Action::MoveTo { .. } => "Moved",
+        Action::Hardlink => "Hardlinked",
+        Action::Symlink { .. } => "Symlinked",
+        Action::Reflink => "Reflinked",
+    }
+}
+
+pub fn render_plan(plan: &DeletionPlan, action: &Action, warning_count: usize) {
+    let verb = plan_verb(action);
+
     println!();
     for group in &plan.groups {
         println!("Duplicate Group:");
         println!("  KEEP    {}", group.keeper.path.display());
 
         for file in &group.to_delete {
-            println!("  DELETE  {}", file.path.display());
+            println!("  {verb}  {}", file.path.display());
         }
 
         let group_reclaimable_bytes = group.reclaimable_size();
@@ -33,10 +57,12 @@ pub fn render_plan(plan: &DeletionPlan, warning_count: usize) {
 }
 
 pub fn render_execution(report: &ExecutionReport) {
+    let verb = execution_verb(&report.action);
+
     for group in &report.groups {
         println!("Group Keeper: '{}'", group.keeper.display());
         for path in &group.removed {
-            println!("  Removed '{}'", path.display());
+            println!("  {verb} '{}'", path.display());
         }
         for skipped in &group.skipped {
             let reason = match skipped.reason {
@@ -47,9 +73,16 @@ pub fn render_execution(report: &ExecutionReport) {
         }
     }
 
+    if !report.pruned_dirs.is_empty() {
+        println!("\nPruned {} empty director(ies):", report.pruned_dirs.len());
+        for dir in &report.pruned_dirs {
+            println!("  Removed dir '{}'", dir.display());
+        }
+    }
+
     if report.skipped_count > 0 {
         println!(
-            "\nCompleted: {} deleted ({} reclaimed), {} skipped.",
+            "\nCompleted: {} processed ({} reclaimed), {} skipped.",
             report.deleted_count,
             format_size(report.reclaimed_bytes),
             report.skipped_count

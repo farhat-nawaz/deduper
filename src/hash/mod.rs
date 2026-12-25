@@ -41,3 +41,50 @@ pub(crate) fn hash_file_with_buf(path: &Path, buffer: &mut [u8]) -> DedupResult<
 
     Ok(hasher.finalize())
 }
+
+/// Performs a full byte-for-byte comparison of two files.
+pub fn files_are_byte_identical(a: &Path, b: &Path) -> DedupResult<bool> {
+    const COMPARE_BUF_SIZE: usize = 64 * 1024;
+
+    let mut file_a = fs::File::open(a).map_err(|source| DedupError::Open {
+        path: a.to_path_buf(),
+        source,
+    })?;
+    let mut file_b = fs::File::open(b).map_err(|source| DedupError::Open {
+        path: b.to_path_buf(),
+        source,
+    })?;
+
+    let mut buf_a = vec![0u8; COMPARE_BUF_SIZE];
+    let mut buf_b = vec![0u8; COMPARE_BUF_SIZE];
+
+    loop {
+        let n_a = read_full_or_eof(&mut file_a, &mut buf_a).map_err(|source| DedupError::Read {
+            path: a.to_path_buf(),
+            source,
+        })?;
+        let n_b = read_full_or_eof(&mut file_b, &mut buf_b).map_err(|source| DedupError::Read {
+            path: b.to_path_buf(),
+            source,
+        })?;
+
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(false);
+        }
+        if n_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = reader.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}

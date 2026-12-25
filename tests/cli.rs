@@ -211,3 +211,137 @@ fn cli_exclude_ext_accepts_leading_dot() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Duplicate Groups:  0"));
 }
+
+#[test]
+fn cli_move_to_and_prune_empty_dirs() {
+    let dir = tempdir().unwrap();
+    let quarantine = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"quarantine me");
+    write_file(dir.path(), "sub/nested/b.txt", b"quarantine me");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "oldest",
+            "--move-to",
+            quarantine.path().to_str().unwrap(),
+            "--prune-empty-dirs",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("sub/nested/b.txt").exists());
+    assert!(!dir.path().join("sub").exists());
+    assert!(quarantine.path().join("sub/nested/b.txt").exists());
+}
+
+#[test]
+fn cli_export_and_apply_plan_end_to_end() {
+    let dir = tempdir().unwrap();
+    let plan_dir = tempdir().unwrap();
+    let plan_file = plan_dir.path().join("plan.json");
+
+    write_file(dir.path(), "first.txt", b"plan payload");
+    write_file(dir.path(), "second.txt", b"plan payload");
+
+    let export_out = deduper_bin()
+        .arg(dir.path())
+        .args(["--export-plan", plan_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+    assert!(plan_file.exists());
+    // Exporting must not modify duplicates.
+    assert!(dir.path().join("first.txt").exists());
+    assert!(dir.path().join("second.txt").exists());
+
+    let apply_out = deduper_bin()
+        .args(["--apply-plan", plan_file.to_str().unwrap(), "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        apply_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+
+    let remaining = usize::from(dir.path().join("first.txt").exists())
+        + usize::from(dir.path().join("second.txt").exists());
+    assert_eq!(remaining, 1);
+}
+
+#[test]
+fn cli_output_script_writes_reviewable_script_without_deleting_files() {
+    let dir = tempdir().unwrap();
+    let script_dir = tempdir().unwrap();
+    let script_file = script_dir.path().join("dedup.sh");
+
+    write_file(dir.path(), "a.txt", b"script payload");
+    write_file(dir.path(), "b.txt", b"script payload");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--hardlink",
+            "--output-script",
+            script_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let script = std::fs::read_to_string(&script_file).unwrap();
+    assert!(script.contains("ln -f --"));
+    assert!(dir.path().join("a.txt").exists());
+    assert!(dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn cli_interactive_mode_respects_user_selection() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"interactive payload");
+    write_file(dir.path(), "b.txt", b"interactive payload");
+
+    let mut child = deduper_bin()
+        .arg(dir.path())
+        .args(["--interactive", "--delete", "--yes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Choose file [2] (b.txt) to keep, deleting [1] (a.txt).
+    child.stdin.take().unwrap().write_all(b"2\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(!dir.path().join("a.txt").exists());
+    assert!(dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn cli_verify_bytes_flag_succeeds() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a.txt", b"verified bytes");
+    write_file(dir.path(), "b.txt", b"verified bytes");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .arg("--verify-bytes")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Duplicate Groups:  1"));
+}

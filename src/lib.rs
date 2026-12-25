@@ -15,8 +15,8 @@ pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
 pub use pipeline::{DuplicateGroup, ScanReport, scan};
 pub use plan::{
-    DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, SkipReason, SkippedFile,
-    execute_deletion_plan, plan_deletion,
+    DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, PLAN_MANIFEST_VERSION,
+    PlanManifest, SkipReason, SkippedFile, execute_deletion_plan, execute_plan, plan_deletion,
 };
 
 /// High-level entry point for running duplicate detection, planning, and execution.
@@ -53,19 +53,37 @@ impl<'a> Deduper<'a> {
         plan_deletion(report.groups, self.config.keep)
     }
 
-    /// Executes a [`DeletionPlan`] against the filesystem.
+    /// Executes a [`DeletionPlan`] against the filesystem using the configured
+    /// [`Action`] (or `Action::Delete` if called explicitly while config is `DryRun`).
     pub fn execute(&self, plan: &DeletionPlan) -> DedupResult<ExecutionReport> {
-        execute_deletion_plan(plan, self.observer)
+        let action = match &self.config.action {
+            Action::DryRun => Action::Delete,
+            other => other.clone(),
+        };
+        execute_plan(
+            plan,
+            &action,
+            &self.config.root_dir,
+            self.config.prune_empty_dirs,
+            self.observer,
+        )
     }
 
-    /// Runs scan + plan, and executes the plan if `config.action` is [`Action::Delete`].
+    /// Runs scan + plan, and executes the plan if `config.action` is mutating.
     pub fn run(&self) -> DedupResult<(DeletionPlan, Option<ExecutionReport>)> {
         let report = self.scan()?;
         let plan = self.plan(report);
 
-        let execution = match self.config.action {
-            Action::DryRun => None,
-            Action::Delete => Some(self.execute(&plan)?),
+        let execution = if self.config.action.is_mutating() {
+            Some(execute_plan(
+                &plan,
+                &self.config.action,
+                &self.config.root_dir,
+                self.config.prune_empty_dirs,
+                self.observer,
+            )?)
+        } else {
+            None
         };
 
         Ok((plan, execution))

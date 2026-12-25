@@ -2,6 +2,8 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{DedupError, DedupResult};
 
 /// Configuration for running a deduplication scan and planning removals.
@@ -13,6 +15,8 @@ pub struct ScanConfig {
     pub action: Action,
     pub threads: Option<usize>,
     pub strict: bool,
+    pub verify_bytes: bool,
+    pub prune_empty_dirs: bool,
 }
 
 impl ScanConfig {
@@ -24,6 +28,8 @@ impl ScanConfig {
             action: Action::default(),
             threads: None,
             strict: false,
+            verify_bytes: false,
+            prune_empty_dirs: false,
         }
     }
 
@@ -49,6 +55,16 @@ impl ScanConfig {
 
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self
+    }
+
+    pub fn with_verify_bytes(mut self, verify_bytes: bool) -> Self {
+        self.verify_bytes = verify_bytes;
+        self
+    }
+
+    pub fn with_prune_empty_dirs(mut self, prune_empty_dirs: bool) -> Self {
+        self.prune_empty_dirs = prune_empty_dirs;
         self
     }
 
@@ -92,7 +108,7 @@ pub struct FileFilter {
 }
 
 /// Policy determining which file is retained in each duplicate group.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeepPolicy {
     #[default]
     Newest,
@@ -100,11 +116,27 @@ pub enum KeepPolicy {
 }
 
 /// Action to take on duplicates once a plan has been generated.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     #[default]
     DryRun,
     Delete,
+    Trash,
+    MoveTo {
+        dest_dir: PathBuf,
+    },
+    Hardlink,
+    Symlink {
+        relative: bool,
+    },
+    Reflink,
+}
+
+impl Action {
+    /// Returns `true` if executing this action mutates files on disk.
+    pub fn is_mutating(&self) -> bool {
+        !matches!(self, Action::DryRun)
+    }
 }
 
 /// A parsed file size threshold in bytes.
@@ -113,7 +145,7 @@ pub enum Action {
 /// and binary IEC units (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB` — powers
 /// of 1024), optional decimal fractions (e.g. `1.5MB`), and optional
 /// whitespace between the number and unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileSize(u64);
 
 impl FileSize {

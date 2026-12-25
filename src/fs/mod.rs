@@ -5,10 +5,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{DedupError, DedupResult};
 
 /// Metadata and filesystem identity captured for a discovered file.
-#[derive(Debug, Clone, Ord, PartialEq, PartialOrd, Eq)]
+#[derive(Debug, Clone, Ord, PartialEq, PartialOrd, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     pub path: PathBuf,
     pub size: u64,
@@ -50,7 +52,7 @@ impl TryFrom<PathBuf> for FileInfo {
 }
 
 /// Platform-specific stable identity of an underlying file (device + inode on Unix).
-#[derive(Debug, Clone, Copy, Ord, Eq, PartialEq, PartialOrd, Hash)]
+#[derive(Debug, Clone, Copy, Ord, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,

@@ -10,7 +10,7 @@ use crate::error::{DedupError, DedupResult, ScanWarning};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::{FileIdentity, FileInfo, walk::find_files_with_warnings};
 use crate::hash::fingerprint::{FINGERPRINT_BUF_SIZE, Fingerprint, fingerprint_file_with_buf};
-use crate::hash::{HASH_BUF_SIZE, hash_file_with_buf};
+use crate::hash::{HASH_BUF_SIZE, files_are_byte_identical, hash_file_with_buf};
 
 pub(crate) struct CandidateGroup {
     pub(crate) files: Vec<FileInfo>,
@@ -54,11 +54,75 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
     observer.on_event(ScanEvent::PhaseFinished(Phase::Fingerprint));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::FullHash));
-    let groups =
+    let mut groups =
         find_duplicates_with_warnings(candidates, observer, threads, config.strict, &mut warnings)?;
     observer.on_event(ScanEvent::PhaseFinished(Phase::FullHash));
 
+    if config.verify_bytes && !groups.is_empty() {
+        observer.on_event(ScanEvent::PhaseStarted(Phase::VerifyBytes));
+        groups = verify_groups_byte_for_byte(groups, config.strict, observer, &mut warnings)?;
+        observer.on_event(ScanEvent::PhaseFinished(Phase::VerifyBytes));
+    }
+
     Ok(ScanReport { groups, warnings })
+}
+
+fn verify_groups_byte_for_byte(
+    groups: Vec<DuplicateGroup>,
+    strict: bool,
+    observer: &dyn Observer,
+    warnings: &mut Vec<ScanWarning>,
+) -> DedupResult<Vec<DuplicateGroup>> {
+    let mut verified = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        let mut subgroups: Vec<Vec<FileInfo>> = Vec::new();
+
+        for file in group.files {
+            observer.on_event(ScanEvent::ProcessingFile(&file.path));
+            let mut placed = false;
+
+            for subgroup in &mut subgroups {
+                match files_are_byte_identical(&subgroup[0].path, &file.path) {
+                    Ok(true) => {
+                        subgroup.push(file.clone());
+                        placed = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) if strict => return Err(err),
+                    Err(err) => {
+                        let warning = ScanWarning::from_error(&err);
+                        observer.on_event(ScanEvent::Warning(&warning));
+                        warnings.push(warning);
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+
+            if !placed {
+                subgroups.push(vec![file]);
+            }
+        }
+
+        for mut subgroup in subgroups {
+            if subgroup.len() > 1 {
+                subgroup.sort_by(|a, b| a.path.cmp(&b.path));
+                verified.push(DuplicateGroup { files: subgroup });
+            }
+        }
+    }
+
+    verified.sort_by(|a, b| {
+        let reclaim_a = (a.files.len().saturating_sub(1) as u64).saturating_mul(a.files[0].size);
+        let reclaim_b = (b.files.len().saturating_sub(1) as u64).saturating_mul(b.files[0].size);
+        Reverse(reclaim_a)
+            .cmp(&Reverse(reclaim_b))
+            .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+    });
+
+    Ok(verified)
 }
 
 /// Stage 0: Deduplicates hard links by inode and discards files with a unique

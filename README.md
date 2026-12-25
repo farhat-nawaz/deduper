@@ -87,9 +87,21 @@ deduper <ROOT_DIR> [OPTIONS]
 
 | Flag | Description | Default |
 |---|---|---|
-| `<ROOT_DIR>` | Directory to scan (positional, required) | — |
+| `<ROOT_DIR>` | Directory to scan (positional, required unless `--apply-plan` is set) | — |
 | `--delete` | Permanently remove duplicate files (prompts for confirmation) | off (dry run) |
-| `-y`, `--yes` | Skip confirmation prompt when `--delete` is set | off |
+| `--trash` | Move duplicate files to OS Trash / Recycle Bin | off |
+| `--move-to <DIR>` | Quarantine duplicate files into `<DIR>` (preserving relative paths) | off |
+| `--hardlink` | Replace duplicates with hard links to the keeper (same filesystem) | off |
+| `--symlink` | Replace duplicates with symlinks to the keeper | off |
+| `--relative-symlinks` | Use relative paths with `--symlink` | off |
+| `--reflink` | Deduplicate using copy-on-write reflinks (APFS / Btrfs / XFS) | off |
+| `-y`, `--yes` | Skip confirmation prompt on mutating actions | off |
+| `-i`, `--interactive` | Interactively choose which copy to keep per group | off |
+| `--export-plan <FILE>` | Export the generated plan to JSON without executing | off |
+| `--apply-plan <FILE>` | Load and execute a previously exported JSON plan | off |
+| `--output-script <FILE>` | Write a reviewable POSIX shell script instead of executing | off |
+| `--prune-empty-dirs` | Remove directories left empty after removing/moving duplicates | off |
+| `--verify-bytes` | Full byte-for-byte comparison after hash matches (paranoid mode) | off |
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
 | `--include-empty` | Include 0-byte (empty) files in duplicate detection | off |
 | `--keep <newest\|oldest>` | Which file in a duplicate group to keep | `newest` |
