@@ -345,3 +345,76 @@ fn cli_verify_bytes_flag_succeeds() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("Duplicate Groups:  1"));
 }
+
+#[test]
+fn cli_scans_multiple_roots_and_respects_first_root_policy() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    write_file(dir_a.path(), "keep_me.txt", b"multi-root data");
+    write_file(dir_b.path(), "delete_me.txt", b"multi-root data");
+
+    let output = deduper_bin()
+        .args([dir_a.path(), dir_b.path()])
+        .args(["--keep", "first-root", "--delete", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(dir_a.path().join("keep_me.txt").exists());
+    assert!(!dir_b.path().join("delete_me.txt").exists());
+}
+
+#[test]
+fn cli_reference_dir_protects_originals_while_deleting_other_copies() {
+    let ref_dir = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    write_file(ref_dir.path(), "original.jpg", b"curated photo");
+    write_file(downloads.path(), "copy.jpg", b"curated photo");
+
+    let output = deduper_bin()
+        .arg(downloads.path())
+        .args(["--reference", ref_dir.path().to_str().unwrap()])
+        .args(["--delete", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(ref_dir.path().join("original.jpg").exists());
+    assert!(!downloads.path().join("copy.jpg").exists());
+}
+
+#[test]
+fn cli_composable_keep_and_prefer_delete_pattern() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "photo (1).jpg", b"same image bytes");
+    write_file(dir.path(), "photo.jpg", b"same image bytes");
+
+    let output = deduper_bin()
+        .arg(dir.path())
+        .args([
+            "--keep",
+            "oldest,shortest-name",
+            "--prefer-delete-pattern",
+            "* (1).*",
+            "--delete",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(dir.path().join("photo.jpg").exists());
+    assert!(!dir.path().join("photo (1).jpg").exists());
+}

@@ -328,6 +328,7 @@ dependencies = [
  "blake3",
  "clap",
  "criterion",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

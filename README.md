@@ -82,12 +82,13 @@ cargo install --path .
 ## CLI Usage
 
 ```
-deduper <ROOT_DIR> [OPTIONS]
+deduper <PATH>... [OPTIONS]
 ```
 
 | Flag | Description | Default |
 |---|---|---|
-| `<ROOT_DIR>` | Directory to scan (positional, required unless `--apply-plan` is set) | — |
+| `<PATH>...` | One or more directories/files to scan (required unless `--apply-plan` is set) | — |
+| `--reference <DIR>` / `--keep-in <DIR>` | Protected reference directories (never modified, always preferred as keepers; repeatable) | none |
 | `--delete` | Permanently remove duplicate files (prompts for confirmation) | off (dry run) |
 | `--trash` | Move duplicate files to OS Trash / Recycle Bin | off |
 | `--move-to <DIR>` | Quarantine duplicate files into `<DIR>` (preserving relative paths) | off |
@@ -104,7 +105,9 @@ deduper <ROOT_DIR> [OPTIONS]
 | `--verify-bytes` | Full byte-for-byte comparison after hash matches (paranoid mode) | off |
 | `--include-hidden-files` | Include dotfiles and dot-directories | off |
 | `--include-empty` | Include 0-byte (empty) files in duplicate detection | off |
-| `--keep <newest\|oldest>` | Which file in a duplicate group to keep | `newest` |
+| `--keep <POLICY,...>` | Comma-separated tie-breaker policies (`newest`, `oldest`, `newest-created`, `oldest-created`, `shortest-path`, `longest-path`, `shallowest`, `deepest`, `shortest-name`, `longest-name`, `alphabetical`, `reverse-alphabetical`, `first-root`, `last-root`) | `newest` |
+| `--prefer-keep-pattern <PAT>` | Prefer keeping paths matching a glob (or `regex:<EXPR>`) pattern (repeatable) | none |
+| `--prefer-delete-pattern <PAT>` | Prefer deleting paths matching a glob (or `regex:<EXPR>`) pattern (repeatable) | none |
 | `--exclude-ext <a,b,c>` | Comma-separated list of extensions to skip (leading `.` optional) | none |
 | `--exclude-dir <a,b,c>` | Comma-separated list of directory names to skip | none |
 | `--max-file-size <SIZE>` | Skip files larger than `SIZE` | none |

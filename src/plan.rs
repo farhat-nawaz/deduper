@@ -1,18 +1,18 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Action, KeepPolicy};
+use crate::config::{Action, KeepPolicy, KeepStrategy};
 use crate::error::{DedupError, DedupResult};
 use crate::events::{Observer, Phase, ScanEvent};
 use crate::fs::FileInfo;
 use crate::fs::ops::{
-    file_identity_is_preserved, move_verified_file, prune_empty_dirs, quarantine_destination,
-    remove_verified_file, replace_with_hardlink, replace_with_reflink, replace_with_symlink,
-    symlink_target_path, trash_verified_file,
+    file_identity_is_preserved, move_verified_file, prune_empty_dirs,
+    quarantine_destination_in_roots, remove_verified_file, replace_with_hardlink,
+    replace_with_reflink, replace_with_symlink, symlink_target_path, trash_verified_file,
 };
 use crate::pipeline::DuplicateGroup;
 
@@ -50,15 +50,15 @@ impl DeletionPlan {
             .sum()
     }
 
-    /// Serializes this plan along with its `root_dir` into a JSON manifest file.
-    pub fn export_json(&self, root_dir: &Path, path: &Path) -> DedupResult<()> {
-        let manifest = PlanManifest::new(root_dir.to_path_buf(), self.clone());
+    /// Serializes this plan along with its scan `roots` into a JSON manifest file.
+    pub fn export_json(&self, roots: &[PathBuf], path: &Path) -> DedupResult<()> {
+        let manifest = PlanManifest::new(roots.to_vec(), self.clone());
         manifest.save_json(path)
     }
 
     /// Generates a reviewable POSIX shell script (`sh`) performing `action` on
     /// every duplicate in this plan with safely single-quoted paths.
-    pub fn to_shell_script(&self, action: &Action, root_dir: &Path) -> DedupResult<String> {
+    pub fn to_shell_script(&self, action: &Action, roots: &[PathBuf]) -> DedupResult<String> {
         let mut out = String::new();
         let _ = writeln!(out, "#!/usr/bin/env sh");
         let _ = writeln!(out, "set -eu");
@@ -89,7 +89,7 @@ impl DeletionPlan {
                         let _ = writeln!(out, "# rm -- {target}");
                     }
                     Action::MoveTo { dest_dir } => {
-                        let dest = quarantine_destination(&file.path, root_dir, dest_dir);
+                        let dest = quarantine_destination_in_roots(&file.path, roots, dest_dir);
                         if let Some(parent) = dest.parent() {
                             let _ = writeln!(out, "mkdir -p -- {}", shell_quote(parent));
                         }
@@ -121,10 +121,10 @@ impl DeletionPlan {
     pub fn write_shell_script(
         &self,
         action: &Action,
-        root_dir: &Path,
+        roots: &[PathBuf],
         path: &Path,
     ) -> DedupResult<()> {
-        let script = self.to_shell_script(action, root_dir)?;
+        let script = self.to_shell_script(action, roots)?;
         fs::write(path, script).map_err(|err| DedupError::PlanIo {
             path: path.to_path_buf(),
             message: err.to_string(),
@@ -136,15 +136,15 @@ impl DeletionPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanManifest {
     pub version: u32,
-    pub root_dir: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub plan: DeletionPlan,
 }
 
 impl PlanManifest {
-    pub fn new(root_dir: PathBuf, plan: DeletionPlan) -> Self {
+    pub fn new(roots: Vec<PathBuf>, plan: DeletionPlan) -> Self {
         Self {
             version: PLAN_MANIFEST_VERSION,
-            root_dir,
+            roots,
             plan,
         }
     }
@@ -217,19 +217,45 @@ pub struct ExecutionReport {
     pub pruned_dirs: Vec<PathBuf>,
 }
 
-/// Builds a deterministic [`DeletionPlan`] by selecting one keeper per
-/// duplicate group according to `policy` and scheduling the remaining files
-/// for deduplication. Groups are ordered by reclaimable space descending, then
-/// by keeper path ascending.
+/// Builds a deterministic [`DeletionPlan`] using a single [`KeepPolicy`].
 pub fn plan_deletion(duplicates: Vec<DuplicateGroup>, policy: KeepPolicy) -> DeletionPlan {
+    let strategy = KeepStrategy::from(policy);
+    plan_deletion_with_strategy(duplicates, &strategy)
+}
+
+/// Builds a deterministic [`DeletionPlan`] using a composable [`KeepStrategy`]
+/// and respecting protected reference files (`FileInfo::is_reference`).
+///
+/// - Any file with `is_reference == true` is never scheduled for deletion.
+/// - If a group contains one or more reference files, the keeper is chosen
+///   exclusively from the reference files.
+/// - If *all* files in a group are reference files, the group is omitted.
+/// - Groups are ordered by reclaimable space descending, then keeper path ascending.
+pub fn plan_deletion_with_strategy(
+    duplicates: Vec<DuplicateGroup>,
+    strategy: &KeepStrategy,
+) -> DeletionPlan {
     let mut groups = Vec::with_capacity(duplicates.len());
 
     for mut group in duplicates {
-        let keeper_idx = choose_keeper_index(&group.files, policy);
-        let keeper = group.files.remove(keeper_idx);
-        group.files.retain(|file| file.path != keeper.path);
-        group.files.sort_by(|a, b| a.path.cmp(&b.path));
+        if group.files.is_empty() {
+            continue;
+        }
 
+        let has_reference = group.files.iter().any(|f| f.is_reference);
+        let keeper_idx = choose_keeper_index(&group.files, strategy, has_reference);
+        let keeper = group.files.remove(keeper_idx);
+
+        // Reference files are strictly protected and never placed in `to_delete`.
+        group
+            .files
+            .retain(|file| !file.is_reference && file.path != keeper.path);
+
+        if group.files.is_empty() {
+            continue;
+        }
+
+        group.files.sort_by(|a, b| a.path.cmp(&b.path));
         groups.push(DeletionGroup {
             keeper,
             to_delete: group.files,
@@ -245,21 +271,97 @@ pub fn plan_deletion(duplicates: Vec<DuplicateGroup>, policy: KeepPolicy) -> Del
     DeletionPlan { groups }
 }
 
-fn choose_keeper_index(files: &[FileInfo], policy: KeepPolicy) -> usize {
-    match policy {
-        KeepPolicy::Newest => files
+fn choose_keeper_index(files: &[FileInfo], strategy: &KeepStrategy, only_reference: bool) -> usize {
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| !only_reference || file.is_reference)
+        .min_by(|(_, a), (_, b)| compare_keeper_preference(a, b, strategy))
+        .map(|(idx, _)| idx)
+        .expect("duplicate group must contain at least one eligible keeper")
+}
+
+/// Compares two candidate files; `Ordering::Less` means `a` is preferred as the keeper.
+fn compare_keeper_preference(a: &FileInfo, b: &FileInfo, strategy: &KeepStrategy) -> Ordering {
+    // 1. Prefer files matching `--prefer-keep-pattern`.
+    if !strategy.prefer_keep_patterns.is_empty() {
+        let a_keep = strategy
+            .prefer_keep_patterns
             .iter()
-            .enumerate()
-            .max_by_key(|(_, file)| (file.modified, Reverse(&file.path)))
-            .map(|(idx, _)| idx)
-            .expect("duplicate group must contain at least one file"),
-        KeepPolicy::Oldest => files
+            .any(|p| p.matches(&a.path));
+        let b_keep = strategy
+            .prefer_keep_patterns
             .iter()
-            .enumerate()
-            .min_by_key(|(_, file)| (file.modified, &file.path))
-            .map(|(idx, _)| idx)
-            .expect("duplicate group must contain at least one file"),
+            .any(|p| p.matches(&b.path));
+        let ord = b_keep.cmp(&a_keep); // true < false
+        if ord != Ordering::Equal {
+            return ord;
+        }
     }
+
+    // 2. Deprioritize files matching `--prefer-delete-pattern`.
+    if !strategy.prefer_delete_patterns.is_empty() {
+        let a_del = strategy
+            .prefer_delete_patterns
+            .iter()
+            .any(|p| p.matches(&a.path));
+        let b_del = strategy
+            .prefer_delete_patterns
+            .iter()
+            .any(|p| p.matches(&b.path));
+        let ord = a_del.cmp(&b_del); // false < true
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    // 3. Apply ordered tie-breaker keep policies.
+    for &policy in &strategy.policies {
+        let ord = compare_by_policy(a, b, policy);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    // 4. Final deterministic tie-breaker: lexicographically smallest path.
+    a.path.cmp(&b.path)
+}
+
+fn compare_by_policy(a: &FileInfo, b: &FileInfo, policy: KeepPolicy) -> Ordering {
+    match policy {
+        KeepPolicy::Newest => b.modified.cmp(&a.modified),
+        KeepPolicy::Oldest => a.modified.cmp(&b.modified),
+        KeepPolicy::NewestCreated => b
+            .created
+            .unwrap_or(b.modified)
+            .cmp(&a.created.unwrap_or(a.modified)),
+        KeepPolicy::OldestCreated => a
+            .created
+            .unwrap_or(a.modified)
+            .cmp(&b.created.unwrap_or(b.modified)),
+        KeepPolicy::ShortestPath => a.path.as_os_str().len().cmp(&b.path.as_os_str().len()),
+        KeepPolicy::LongestPath => b.path.as_os_str().len().cmp(&a.path.as_os_str().len()),
+        KeepPolicy::Shallowest => a
+            .path
+            .components()
+            .count()
+            .cmp(&b.path.components().count()),
+        KeepPolicy::Deepest => b
+            .path
+            .components()
+            .count()
+            .cmp(&a.path.components().count()),
+        KeepPolicy::ShortestName => file_name_len(&a.path).cmp(&file_name_len(&b.path)),
+        KeepPolicy::LongestName => file_name_len(&b.path).cmp(&file_name_len(&a.path)),
+        KeepPolicy::Alphabetical => a.path.cmp(&b.path),
+        KeepPolicy::ReverseAlphabetical => b.path.cmp(&a.path),
+        KeepPolicy::FirstRoot => a.root_index.cmp(&b.root_index),
+        KeepPolicy::LastRoot => b.root_index.cmp(&a.root_index),
+    }
+}
+
+fn file_name_len(path: &Path) -> usize {
+    path.file_name().map_or(0, |name| name.len())
 }
 
 /// Executes a [`DeletionPlan`] using permanent deletion (`Action::Delete`).
@@ -267,7 +369,7 @@ pub fn execute_deletion_plan(
     plan: &DeletionPlan,
     observer: &dyn Observer,
 ) -> DedupResult<ExecutionReport> {
-    execute_plan(plan, &Action::Delete, Path::new(""), false, observer)
+    execute_plan(plan, &Action::Delete, &[], false, observer)
 }
 
 /// Executes a [`DeletionPlan`] with the specified [`Action`], re-verifying
@@ -277,7 +379,7 @@ pub fn execute_deletion_plan(
 pub fn execute_plan(
     plan: &DeletionPlan,
     action: &Action,
-    root_dir: &Path,
+    roots: &[PathBuf],
     prune_empty: bool,
     observer: &dyn Observer,
 ) -> DedupResult<ExecutionReport> {
@@ -323,7 +425,7 @@ pub fn execute_plan(
                 Action::Delete => remove_verified_file(file),
                 Action::Trash => trash_verified_file(file),
                 Action::MoveTo { dest_dir } => {
-                    move_verified_file(file, root_dir, dest_dir).map(|_| ())
+                    move_verified_file(file, roots, dest_dir).map(|_| ())
                 }
                 Action::Hardlink => replace_with_hardlink(&group.keeper, file),
                 Action::Symlink { relative } => {
@@ -370,8 +472,8 @@ pub fn execute_plan(
         });
     }
 
-    if prune_empty && !vacated_paths.is_empty() && !root_dir.as_os_str().is_empty() {
-        report.pruned_dirs = prune_empty_dirs(&vacated_paths, root_dir);
+    if prune_empty && !vacated_paths.is_empty() && !roots.is_empty() {
+        report.pruned_dirs = prune_empty_dirs(&vacated_paths, roots);
     }
 
     observer.on_event(ScanEvent::PhaseFinished(Phase::Execute));

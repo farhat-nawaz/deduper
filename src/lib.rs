@@ -6,17 +6,20 @@ pub mod error;
 pub mod events;
 pub mod fs;
 pub mod hash;
+pub mod pattern;
 pub mod pipeline;
 pub mod plan;
 
-pub use config::{Action, FileFilter, FileSize, KeepPolicy, ScanConfig};
+pub use config::{Action, FileFilter, FileSize, KeepPolicy, KeepStrategy, ScanConfig};
 pub use error::{DedupError, DedupResult, ScanWarning};
 pub use events::{NoopObserver, Observer, Phase, ScanEvent};
 pub use fs::{FileIdentity, FileInfo};
+pub use pattern::PathPattern;
 pub use pipeline::{DuplicateGroup, ScanReport, scan};
 pub use plan::{
     DeletedGroupReport, DeletionGroup, DeletionPlan, ExecutionReport, PLAN_MANIFEST_VERSION,
     PlanManifest, SkipReason, SkippedFile, execute_deletion_plan, execute_plan, plan_deletion,
+    plan_deletion_with_strategy,
 };
 
 /// High-level entry point for running duplicate detection, planning, and execution.
@@ -48,9 +51,9 @@ impl<'a> Deduper<'a> {
         scan(&self.config, self.observer)
     }
 
-    /// Converts a [`ScanReport`] into a [`DeletionPlan`] using the configured keep policy.
+    /// Converts a [`ScanReport`] into a [`DeletionPlan`] using the configured keep strategy.
     pub fn plan(&self, report: ScanReport) -> DeletionPlan {
-        plan_deletion(report.groups, self.config.keep)
+        plan_deletion_with_strategy(report.groups, &self.config.keep)
     }
 
     /// Executes a [`DeletionPlan`] against the filesystem using the configured
@@ -63,7 +66,7 @@ impl<'a> Deduper<'a> {
         execute_plan(
             plan,
             &action,
-            &self.config.root_dir,
+            &self.config.roots,
             self.config.prune_empty_dirs,
             self.observer,
         )
@@ -78,7 +81,7 @@ impl<'a> Deduper<'a> {
             Some(execute_plan(
                 &plan,
                 &self.config.action,
-                &self.config.root_dir,
+                &self.config.roots,
                 self.config.prune_empty_dirs,
                 self.observer,
             )?)

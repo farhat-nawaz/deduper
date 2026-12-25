@@ -19,18 +19,17 @@ fn main() -> anyhow::Result<()> {
 
     let observer = TerminalObserver::new();
 
-    let (root_dir, plan, warning_count, effective_action) = if let Some(plan_path) = apply_plan_path
-    {
+    let (roots, plan, warning_count, effective_action) = if let Some(plan_path) = apply_plan_path {
         let manifest = PlanManifest::load_json(&plan_path)?;
         let action = if requested_action.is_mutating() || output_script_path.is_some() {
             requested_action
         } else {
             Action::Delete
         };
-        (manifest.root_dir, manifest.plan, 0, action)
+        (manifest.roots, manifest.plan, 0, action)
     } else {
-        let config: ScanConfig = options.into();
-        let root_dir = config.root_dir.clone();
+        let config: ScanConfig = options.try_into()?;
+        let roots = config.roots.clone();
         let deduper = Deduper::new(config).with_observer(&observer);
 
         let report = deduper.scan()?;
@@ -40,20 +39,20 @@ fn main() -> anyhow::Result<()> {
         } else {
             deduper.plan(report)
         };
-        (root_dir, plan, warning_count, requested_action)
+        (roots, plan, warning_count, requested_action)
     };
 
     render_plan(&plan, &effective_action, warning_count);
 
     let mut wrote_artifact = false;
     if let Some(export_path) = export_plan_path {
-        plan.export_json(&root_dir, &export_path)?;
+        plan.export_json(&roots, &export_path)?;
         println!("\nExported plan to '{}'.", export_path.display());
         wrote_artifact = true;
     }
 
     if let Some(script_path) = output_script_path {
-        plan.write_shell_script(&effective_action, &root_dir, &script_path)?;
+        plan.write_shell_script(&effective_action, &roots, &script_path)?;
         println!("\nWrote shell script to '{}'.", script_path.display());
         wrote_artifact = true;
     }
@@ -71,7 +70,7 @@ fn main() -> anyhow::Result<()> {
         let execution = execute_plan(
             &plan,
             &effective_action,
-            &root_dir,
+            &roots,
             prune_empty_dirs,
             &observer,
         )?;

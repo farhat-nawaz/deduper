@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -39,13 +40,50 @@ pub fn scan(config: &ScanConfig, observer: &dyn Observer) -> DedupResult<ScanRep
     let mut warnings = Vec::new();
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::Discover));
-    let files = find_files_with_warnings(
-        &config.root_dir,
-        &config.filter,
-        config.strict,
-        observer,
-        &mut warnings,
-    )?;
+    let mut files = Vec::new();
+
+    // Canonicalize reference roots so overlapping scan roots still protect
+    // files residing inside a reference directory.
+    let ref_canons: Vec<PathBuf> = config
+        .reference_dirs
+        .iter()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+        .collect();
+
+    // Walk reference directories first so they claim their inodes with
+    // `is_reference = true` before any overlapping scan root.
+    for ref_dir in &config.reference_dirs {
+        let mut ref_files = find_files_with_warnings(
+            ref_dir,
+            &config.filter,
+            config.strict,
+            observer,
+            &mut warnings,
+        )?;
+        for file in &mut ref_files {
+            file.is_reference = true;
+            file.root_index = 0;
+        }
+        files.extend(ref_files);
+    }
+
+    for (root_idx, root) in config.roots.iter().enumerate() {
+        let mut root_files =
+            find_files_with_warnings(root, &config.filter, config.strict, observer, &mut warnings)?;
+        for file in &mut root_files {
+            file.root_index = root_idx;
+            if !ref_canons.is_empty() {
+                let canon = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+                if ref_canons
+                    .iter()
+                    .any(|ref_root| canon.starts_with(ref_root))
+                {
+                    file.is_reference = true;
+                }
+            }
+        }
+        files.extend(root_files);
+    }
     observer.on_event(ScanEvent::PhaseFinished(Phase::Discover));
 
     observer.on_event(ScanEvent::PhaseStarted(Phase::Fingerprint));

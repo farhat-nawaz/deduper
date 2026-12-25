@@ -1,17 +1,22 @@
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DedupError, DedupResult};
+use crate::pattern::PathPattern;
 
 /// Configuration for running a deduplication scan and planning removals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanConfig {
-    pub root_dir: PathBuf,
+    /// One or more root directories (or files) to scan for duplicates.
+    pub roots: Vec<PathBuf>,
+    /// Protected reference directories: files inside these are never deleted
+    /// or modified, and are always preferred as keepers over non-reference copies.
+    pub reference_dirs: Vec<PathBuf>,
     pub filter: FileFilter,
-    pub keep: KeepPolicy,
+    pub keep: KeepStrategy,
     pub action: Action,
     pub threads: Option<usize>,
     pub strict: bool,
@@ -20,11 +25,18 @@ pub struct ScanConfig {
 }
 
 impl ScanConfig {
+    /// Creates a [`ScanConfig`] scanning a single root path.
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self::from_roots([root_dir.into()])
+    }
+
+    /// Creates a [`ScanConfig`] scanning multiple root paths in order.
+    pub fn from_roots(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
-            root_dir: root_dir.into(),
+            roots: roots.into_iter().collect(),
+            reference_dirs: Vec::new(),
             filter: FileFilter::default(),
-            keep: KeepPolicy::default(),
+            keep: KeepStrategy::default(),
             action: Action::default(),
             threads: None,
             strict: false,
@@ -33,13 +45,28 @@ impl ScanConfig {
         }
     }
 
+    pub fn with_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    pub fn with_reference_dirs(mut self, reference_dirs: Vec<PathBuf>) -> Self {
+        self.reference_dirs = reference_dirs;
+        self
+    }
+
     pub fn with_filter(mut self, filter: FileFilter) -> Self {
         self.filter = filter;
         self
     }
 
     pub fn with_keep_policy(mut self, keep: KeepPolicy) -> Self {
-        self.keep = keep;
+        self.keep = KeepStrategy::from(keep);
+        self
+    }
+
+    pub fn with_keep_strategy(mut self, strategy: KeepStrategy) -> Self {
+        self.keep = strategy;
         self
     }
 
@@ -68,8 +95,21 @@ impl ScanConfig {
         self
     }
 
+    /// Returns the first configured root directory, or an empty path if none.
+    pub fn primary_root(&self) -> &Path {
+        self.roots
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+
     /// Validates configuration invariants before running a scan.
     pub fn validate(&self) -> DedupResult<()> {
+        if self.roots.is_empty() {
+            return Err(DedupError::InvalidArgument {
+                message: "at least one root path must be provided".to_string(),
+            });
+        }
         if let (Some(min), Some(max)) = (self.filter.min_file_size, self.filter.max_file_size)
             && min > max
         {
@@ -107,12 +147,103 @@ pub struct FileFilter {
     pub min_file_size: Option<FileSize>,
 }
 
-/// Policy determining which file is retained in each duplicate group.
+/// Single criterion for choosing which file to keep in a duplicate group.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeepPolicy {
     #[default]
     Newest,
     Oldest,
+    NewestCreated,
+    OldestCreated,
+    ShortestPath,
+    LongestPath,
+    Shallowest,
+    Deepest,
+    ShortestName,
+    LongestName,
+    Alphabetical,
+    ReverseAlphabetical,
+    FirstRoot,
+    LastRoot,
+}
+
+impl FromStr for KeepPolicy {
+    type Err = DedupError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "newest" => Ok(Self::Newest),
+            "oldest" => Ok(Self::Oldest),
+            "newest-created" => Ok(Self::NewestCreated),
+            "oldest-created" => Ok(Self::OldestCreated),
+            "shortest-path" => Ok(Self::ShortestPath),
+            "longest-path" => Ok(Self::LongestPath),
+            "shallowest" => Ok(Self::Shallowest),
+            "deepest" => Ok(Self::Deepest),
+            "shortest-name" => Ok(Self::ShortestName),
+            "longest-name" => Ok(Self::LongestName),
+            "alphabetical" => Ok(Self::Alphabetical),
+            "reverse-alphabetical" => Ok(Self::ReverseAlphabetical),
+            "first-root" => Ok(Self::FirstRoot),
+            "last-root" => Ok(Self::LastRoot),
+            other => Err(DedupError::InvalidArgument {
+                message: format!("unknown keep policy `{other}`"),
+            }),
+        }
+    }
+}
+
+/// Composable keeper selection rules: ordered tie-breaker policies plus
+/// optional keep/delete path pattern preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepStrategy {
+    /// Ordered list of keep policies (earlier takes precedence, later breaks ties).
+    pub policies: Vec<KeepPolicy>,
+    /// Paths matching any of these patterns are preferred as keepers.
+    pub prefer_keep_patterns: Vec<PathPattern>,
+    /// Paths matching any of these patterns are preferred for deletion.
+    pub prefer_delete_patterns: Vec<PathPattern>,
+}
+
+impl Default for KeepStrategy {
+    fn default() -> Self {
+        Self::from(KeepPolicy::default())
+    }
+}
+
+impl From<KeepPolicy> for KeepStrategy {
+    fn from(policy: KeepPolicy) -> Self {
+        Self {
+            policies: vec![policy],
+            prefer_keep_patterns: Vec::new(),
+            prefer_delete_patterns: Vec::new(),
+        }
+    }
+}
+
+impl KeepStrategy {
+    pub fn from_policies(policies: Vec<KeepPolicy>) -> Self {
+        let policies = if policies.is_empty() {
+            vec![KeepPolicy::default()]
+        } else {
+            policies
+        };
+        Self {
+            policies,
+            prefer_keep_patterns: Vec::new(),
+            prefer_delete_patterns: Vec::new(),
+        }
+    }
+
+    pub fn with_prefer_keep_patterns(mut self, patterns: Vec<PathPattern>) -> Self {
+        self.prefer_keep_patterns = patterns;
+        self
+    }
+
+    pub fn with_prefer_delete_patterns(mut self, patterns: Vec<PathPattern>) -> Self {
+        self.prefer_delete_patterns = patterns;
+        self
+    }
 }
 
 /// Action to take on duplicates once a plan has been generated.
