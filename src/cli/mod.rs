@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use deduper::{
-    Action, DedupError, FileFilter, FileSize, KeepPolicy, KeepStrategy, PathPattern, ScanConfig,
+    Action, DedupError, DirMatchScope, FileFilter, FileSize, KeepPolicy, KeepStrategy, PathPattern,
+    ScanConfig, TimeSpec,
 };
 
 #[derive(Parser, Debug)]
@@ -85,6 +86,54 @@ pub struct Options {
     #[arg(long)]
     pub include_empty: bool,
 
+    /// Honor .gitignore and .ignore files while scanning
+    #[arg(long, overrides_with = "no_ignore")]
+    pub respect_gitignore: bool,
+
+    /// Do not honor .gitignore / .ignore files (default)
+    #[arg(long, overrides_with = "respect_gitignore")]
+    pub no_ignore: bool,
+
+    /// Maximum directory traversal depth
+    #[arg(long, value_name = "N")]
+    pub max_depth: Option<usize>,
+
+    /// Minimum directory traversal depth
+    #[arg(long, value_name = "N")]
+    pub min_depth: Option<usize>,
+
+    /// Stay on the same filesystem / mount point
+    #[arg(short = 'x', long)]
+    pub one_file_system: bool,
+
+    /// Follow symbolic links during traversal (with cycle detection)
+    #[arg(short = 'L', long)]
+    pub follow_symlinks: bool,
+
+    /// Report hard-linked inode aliases separately in the output
+    #[arg(long)]
+    pub report_hardlinks: bool,
+
+    /// Only include files modified at or after this time/age (e.g. `30d`, `2025-01-01`)
+    #[arg(long, value_name = "TIME")]
+    pub modified_after: Option<TimeSpec>,
+
+    /// Only include files modified at or before this time/age (e.g. `7d`, `2025-06-01`)
+    #[arg(long, value_name = "TIME")]
+    pub modified_before: Option<TimeSpec>,
+
+    /// Only consider files sharing the exact same filename as potential duplicates
+    #[arg(long)]
+    pub same_name: bool,
+
+    /// Only report duplicates residing in the exact same parent directory
+    #[arg(long, conflicts_with = "cross_dir_only")]
+    pub same_dir_only: bool,
+
+    /// Only report duplicates spanning at least two distinct parent directories
+    #[arg(long, conflicts_with = "same_dir_only")]
+    pub cross_dir_only: bool,
+
     /// Ordered comma-separated keep policies (earlier takes precedence, later breaks ties)
     #[arg(long, value_enum, value_delimiter = ',', default_value = "newest")]
     pub keep: Vec<KeepPolicyArg>,
@@ -97,6 +146,10 @@ pub struct Options {
     #[arg(long = "prefer-delete-pattern", value_name = "PATTERN")]
     pub prefer_delete_patterns: Vec<String>,
 
+    /// Comma-separated allowlist of extensions to include (leading `.` optional)
+    #[arg(long, value_delimiter = ',')]
+    pub include_ext: Option<Vec<String>>,
+
     /// Comma separated list of extensions to be ignored
     #[arg(long, value_delimiter = ',')]
     pub exclude_ext: Option<Vec<String>>,
@@ -104,6 +157,22 @@ pub struct Options {
     /// Comma separated list of directories to be ignored
     #[arg(long, value_delimiter = ',')]
     pub exclude_dir: Option<Vec<String>>,
+
+    /// Only include paths matching this glob pattern (repeatable)
+    #[arg(long = "include", value_name = "GLOB")]
+    pub include_globs: Vec<String>,
+
+    /// Exclude paths matching this glob pattern (repeatable)
+    #[arg(long = "exclude", value_name = "GLOB")]
+    pub exclude_globs: Vec<String>,
+
+    /// Only include paths matching this regular expression (repeatable)
+    #[arg(long = "regex", value_name = "PATTERN")]
+    pub include_regexes: Vec<String>,
+
+    /// Exclude paths matching this regular expression (repeatable)
+    #[arg(long = "exclude-regex", value_name = "PATTERN")]
+    pub exclude_regexes: Vec<String>,
 
     /// Files with size greater than this will be ignored
     #[arg(long)]
@@ -190,13 +259,40 @@ impl TryFrom<Options> for ScanConfig {
 
     fn try_from(options: Options) -> Result<Self, Self::Error> {
         let action = options.action();
+
+        let mut include_patterns = Vec::new();
+        for g in &options.include_globs {
+            include_patterns.push(PathPattern::parse_glob(g)?);
+        }
+        for r in &options.include_regexes {
+            include_patterns.push(PathPattern::parse_regex(r)?);
+        }
+
+        let mut exclude_patterns = Vec::new();
+        for g in &options.exclude_globs {
+            exclude_patterns.push(PathPattern::parse_glob(g)?);
+        }
+        for r in &options.exclude_regexes {
+            exclude_patterns.push(PathPattern::parse_regex(r)?);
+        }
+
         let filter = FileFilter {
+            include_extensions: options.include_ext.unwrap_or_default(),
             exclude_extensions: options.exclude_ext.unwrap_or_default(),
             exclude_dirs: options.exclude_dir.unwrap_or_default(),
+            include_patterns,
+            exclude_patterns,
             include_hidden_files: options.include_hidden_files,
             include_empty_files: options.include_empty,
+            respect_gitignore: options.respect_gitignore && !options.no_ignore,
+            max_depth: options.max_depth,
+            min_depth: options.min_depth,
+            one_file_system: options.one_file_system,
+            follow_symlinks: options.follow_symlinks,
             max_file_size: options.max_file_size,
             min_file_size: options.min_file_size,
+            modified_after: options.modified_after.map(TimeSpec::into_system_time),
+            modified_before: options.modified_before.map(TimeSpec::into_system_time),
         };
 
         let policies: Vec<KeepPolicy> = options.keep.into_iter().map(Into::into).collect();
@@ -215,6 +311,14 @@ impl TryFrom<Options> for ScanConfig {
             .with_prefer_keep_patterns(prefer_keep_patterns)
             .with_prefer_delete_patterns(prefer_delete_patterns);
 
+        let dir_scope = if options.same_dir_only {
+            DirMatchScope::SameDirOnly
+        } else if options.cross_dir_only {
+            DirMatchScope::CrossDirOnly
+        } else {
+            DirMatchScope::Any
+        };
+
         let mut config = ScanConfig::from_roots(options.roots)
             .with_reference_dirs(options.reference_dirs)
             .with_filter(filter)
@@ -222,7 +326,10 @@ impl TryFrom<Options> for ScanConfig {
             .with_action(action)
             .with_strict(options.strict)
             .with_verify_bytes(options.verify_bytes)
-            .with_prune_empty_dirs(options.prune_empty_dirs);
+            .with_prune_empty_dirs(options.prune_empty_dirs)
+            .with_same_name(options.same_name)
+            .with_dir_scope(dir_scope)
+            .with_report_hardlinks(options.report_hardlinks);
 
         if let Some(threads) = options.threads {
             config = config.with_threads(threads.get());
@@ -252,16 +359,40 @@ mod tests {
             "--verify-bytes",
             "--include-hidden-files",
             "--include-empty",
+            "--respect-gitignore",
+            "--min-depth",
+            "1",
+            "--max-depth",
+            "4",
+            "-x",
+            "-L",
+            "--report-hardlinks",
+            "--modified-after",
+            "2024-01-01",
+            "--modified-before",
+            "2026-01-01",
+            "--same-name",
+            "--cross-dir-only",
             "--keep",
             "oldest,shortest-path,alphabetical",
             "--prefer-keep-pattern",
             "**/originals/**",
             "--prefer-delete-pattern",
             "*copy*",
+            "--include-ext",
+            "jpg,png",
             "--exclude-ext",
             "log",
             "--exclude-dir",
             "target",
+            "--include",
+            "*.jpg",
+            "--exclude",
+            "**/tmp/**",
+            "--regex",
+            "IMG_\\d+",
+            "--exclude-regex",
+            "thumb",
             "--max-file-size",
             "10MiB",
             "--min-file-size",
@@ -297,10 +428,23 @@ mod tests {
         assert!(config.strict);
         assert!(config.verify_bytes);
         assert!(config.prune_empty_dirs);
+        assert!(config.same_name);
+        assert_eq!(config.dir_scope, DirMatchScope::CrossDirOnly);
+        assert!(config.report_hardlinks);
         assert!(config.filter.include_hidden_files);
         assert!(config.filter.include_empty_files);
+        assert!(config.filter.respect_gitignore);
+        assert_eq!(config.filter.min_depth, Some(1));
+        assert_eq!(config.filter.max_depth, Some(4));
+        assert!(config.filter.one_file_system);
+        assert!(config.filter.follow_symlinks);
+        assert!(config.filter.modified_after.is_some());
+        assert!(config.filter.modified_before.is_some());
+        assert_eq!(config.filter.include_extensions, vec!["jpg", "png"]);
         assert_eq!(config.filter.exclude_extensions, vec!["log"]);
         assert_eq!(config.filter.exclude_dirs, vec!["target"]);
+        assert_eq!(config.filter.include_patterns.len(), 2);
+        assert_eq!(config.filter.exclude_patterns.len(), 2);
         assert_eq!(config.filter.max_file_size.unwrap().bytes(), 10 * 1_048_576);
         assert_eq!(config.filter.min_file_size.unwrap().bytes(), 1_000);
     }
@@ -316,14 +460,15 @@ mod tests {
         assert_eq!(config.keep, KeepStrategy::default());
         assert_eq!(config.threads, None);
         assert!(!config.strict);
-        assert!(!config.verify_bytes);
-        assert!(!config.prune_empty_dirs);
-        assert!(!config.filter.include_hidden_files);
-        assert!(!config.filter.include_empty_files);
-        assert!(config.filter.exclude_extensions.is_empty());
-        assert!(config.filter.exclude_dirs.is_empty());
-        assert!(config.filter.max_file_size.is_none());
-        assert!(config.filter.min_file_size.is_none());
+        assert!(!config.same_name);
+        assert_eq!(config.dir_scope, DirMatchScope::Any);
+        assert!(!config.report_hardlinks);
+        assert!(!config.filter.respect_gitignore);
+        assert!(!config.filter.one_file_system);
+        assert!(!config.filter.follow_symlinks);
+        assert!(config.filter.include_extensions.is_empty());
+        assert!(config.filter.include_patterns.is_empty());
+        assert!(config.filter.exclude_patterns.is_empty());
     }
 
     #[test]
@@ -364,8 +509,19 @@ mod tests {
         assert!(Options::try_parse_from(["deduper", "/tmp", "--delete", "--trash"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--hardlink", "--symlink"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--relative-symlinks"]).is_err());
+        assert!(
+            Options::try_parse_from(["deduper", "/tmp", "--same-dir-only", "--cross-dir-only"])
+                .is_err()
+        );
         assert!(Options::try_parse_from(["deduper", "--apply-plan", "plan.json"]).is_ok());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--apply-plan", "plan.json"]).is_err());
+
+        // --respect-gitignore / --no-ignore override each other cleanly
+        let opts =
+            Options::try_parse_from(["deduper", "/tmp", "--respect-gitignore", "--no-ignore"])
+                .unwrap();
+        let cfg: ScanConfig = opts.try_into().unwrap();
+        assert!(!cfg.filter.respect_gitignore);
     }
 
     #[test]
@@ -374,6 +530,9 @@ mod tests {
         assert!(Options::try_parse_from(["deduper", "/tmp", "--keep", "random"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--min-file-size", "500"]).is_err());
         assert!(Options::try_parse_from(["deduper", "/tmp", "--threads", "0"]).is_err());
+        assert!(
+            Options::try_parse_from(["deduper", "/tmp", "--modified-after", "notadate"]).is_err()
+        );
 
         let bad_pat =
             Options::try_parse_from(["deduper", "/tmp", "--prefer-delete-pattern", "regex:[bad"])

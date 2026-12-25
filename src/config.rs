@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,7 @@ use crate::pattern::PathPattern;
 pub struct ScanConfig {
     /// One or more root directories (or files) to scan for duplicates.
     pub roots: Vec<PathBuf>,
-    /// Protected reference directories: files inside these are never deleted
+    /// Protected reference directories: files inside are never deleted
     /// or modified, and are always preferred as keepers over non-reference copies.
     pub reference_dirs: Vec<PathBuf>,
     pub filter: FileFilter,
@@ -22,6 +23,12 @@ pub struct ScanConfig {
     pub strict: bool,
     pub verify_bytes: bool,
     pub prune_empty_dirs: bool,
+    /// Only consider files with matching filenames as potential duplicates.
+    pub same_name: bool,
+    /// Restrict duplicate groups by directory relationship.
+    pub dir_scope: DirMatchScope,
+    /// Collect and return hard-linked inode alias groups in [`crate::ScanReport`].
+    pub report_hardlinks: bool,
 }
 
 impl ScanConfig {
@@ -42,6 +49,9 @@ impl ScanConfig {
             strict: false,
             verify_bytes: false,
             prune_empty_dirs: false,
+            same_name: false,
+            dir_scope: DirMatchScope::default(),
+            report_hardlinks: false,
         }
     }
 
@@ -95,6 +105,21 @@ impl ScanConfig {
         self
     }
 
+    pub fn with_same_name(mut self, same_name: bool) -> Self {
+        self.same_name = same_name;
+        self
+    }
+
+    pub fn with_dir_scope(mut self, dir_scope: DirMatchScope) -> Self {
+        self.dir_scope = dir_scope;
+        self
+    }
+
+    pub fn with_report_hardlinks(mut self, report_hardlinks: bool) -> Self {
+        self.report_hardlinks = report_hardlinks;
+        self
+    }
+
     /// Returns the first configured root directory, or an empty path if none.
     pub fn primary_root(&self) -> &Path {
         self.roots
@@ -121,6 +146,21 @@ impl ScanConfig {
                 ),
             });
         }
+        if let (Some(min_d), Some(max_d)) = (self.filter.min_depth, self.filter.max_depth)
+            && min_d > max_d
+        {
+            return Err(DedupError::InvalidArgument {
+                message: format!("min-depth ({min_d}) cannot be greater than max-depth ({max_d})"),
+            });
+        }
+        if let (Some(after), Some(before)) =
+            (self.filter.modified_after, self.filter.modified_before)
+            && after > before
+        {
+            return Err(DedupError::InvalidArgument {
+                message: "modified-after cannot be later than modified-before".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -136,15 +176,47 @@ impl ScanConfig {
     }
 }
 
+/// Directory-relationship constraint applied to duplicate groups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirMatchScope {
+    /// Match duplicates regardless of parent directories.
+    #[default]
+    Any,
+    /// Only report duplicates sharing the exact same parent directory.
+    SameDirOnly,
+    /// Only report duplicates spanning at least two distinct parent directories.
+    CrossDirOnly,
+}
+
 /// Criteria used to include or exclude files and directories during traversal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileFilter {
+    /// Allowlist of extensions (empty means all extensions allowed).
+    pub include_extensions: Vec<String>,
+    /// Denylist of extensions.
     pub exclude_extensions: Vec<String>,
+    /// Directory names to skip completely during traversal.
     pub exclude_dirs: Vec<String>,
+    /// Allowlist of glob/regex path patterns (empty means all paths allowed).
+    pub include_patterns: Vec<PathPattern>,
+    /// Denylist of glob/regex path patterns.
+    pub exclude_patterns: Vec<PathPattern>,
     pub include_hidden_files: bool,
     pub include_empty_files: bool,
+    /// Honor `.gitignore` / `.ignore` rules while traversing.
+    pub respect_gitignore: bool,
+    pub max_depth: Option<usize>,
+    pub min_depth: Option<usize>,
+    /// Stay on the same filesystem / mount point (`-x`).
+    pub one_file_system: bool,
+    /// Follow symbolic links with cycle detection (`-L`).
+    pub follow_symlinks: bool,
     pub max_file_size: Option<FileSize>,
     pub min_file_size: Option<FileSize>,
+    /// Only include files modified at or after this timestamp.
+    pub modified_after: Option<SystemTime>,
+    /// Only include files modified at or before this timestamp.
+    pub modified_before: Option<SystemTime>,
 }
 
 /// Single criterion for choosing which file to keep in a duplicate group.
@@ -343,4 +415,138 @@ impl FromStr for FileSize {
 
         Ok(FileSize(bytes))
     }
+}
+
+/// A parsed time point for `--modified-after` / `--modified-before`.
+///
+/// Accepts either:
+/// - Relative ages subtracted from now: `<N>s`, `<N>m`, `<N>h`, `<N>d`, `<N>w`, `<N>y` (e.g. `30d`, `12h`).
+/// - UTC ISO-8601 dates/timestamps: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[Z]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TimeSpec(SystemTime);
+
+impl TimeSpec {
+    pub fn into_system_time(self) -> SystemTime {
+        self.0
+    }
+}
+
+impl FromStr for TimeSpec {
+    type Err = DedupError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_time_spec(s).map(TimeSpec)
+    }
+}
+
+/// Parses a relative age (`30d`, `24h`, `2w`) or UTC ISO-8601 date (`2025-01-01`,
+/// `2025-01-01T12:30:00Z`) into a [`SystemTime`].
+pub fn parse_time_spec(s: &str) -> DedupResult<SystemTime> {
+    let s = s.trim();
+    let error = || DedupError::InvalidArgument {
+        message: format!(
+            "Invalid time specification `{s}` (expected e.g. `30d`, `12h`, `2025-01-01`, or `2025-01-01T12:00:00Z`)"
+        ),
+    };
+
+    if s.is_empty() {
+        return Err(error());
+    }
+
+    // Try ISO-8601 date / timestamp if it contains `-`.
+    if s.contains('-') {
+        let secs = parse_iso8601_utc(s).ok_or_else(error)?;
+        return if secs >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::from_secs(secs as u64))
+                .ok_or_else(error)
+        } else {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(secs.unsigned_abs()))
+                .ok_or_else(error)
+        };
+    }
+
+    // Otherwise parse relative duration `<N><unit>` ago from now.
+    let pos = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(error)?;
+    let (num_str, unit) = s.split_at(pos);
+    let amount: u64 = num_str.parse().map_err(|_| error())?;
+    let unit_secs: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" => 1,
+        "m" | "min" | "mins" => 60,
+        "h" | "hr" | "hrs" => 3_600,
+        "d" | "day" | "days" => 86_400,
+        "w" | "wk" | "wks" => 7 * 86_400,
+        "y" | "yr" | "yrs" => 365 * 86_400,
+        _ => return Err(error()),
+    };
+
+    let delta = Duration::from_secs(amount.checked_mul(unit_secs).ok_or_else(error)?);
+    SystemTime::now().checked_sub(delta).ok_or_else(error)
+}
+
+fn parse_iso8601_utc(s: &str) -> Option<i64> {
+    let s = s
+        .strip_suffix('Z')
+        .or_else(|| s.strip_suffix('z'))
+        .unwrap_or(s);
+    let (date_part, time_part) = match s.split_once('T').or_else(|| s.split_once(' ')) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: u32 = date_iter.next()?.parse().ok()?;
+    let day: u32 = date_iter.next()?.parse().ok()?;
+    if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day > max_day {
+        return None;
+    }
+
+    let (hour, min, sec) = if let Some(t) = time_part {
+        let mut time_iter = t.split(':');
+        let h: u32 = time_iter.next()?.parse().ok()?;
+        let m: u32 = time_iter.next()?.parse().ok()?;
+        let sc: u32 = time_iter.next().unwrap_or("0").parse().ok()?;
+        if time_iter.next().is_some() || h > 23 || m > 59 || sc > 59 {
+            return None;
+        }
+        (h, m, sc)
+    } else {
+        (0, 0, 0)
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Converts a proleptic Gregorian calendar date into days since 1970-01-01
+/// (Howard Hinnant's civil-to-days algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }

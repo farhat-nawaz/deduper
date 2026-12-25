@@ -33,6 +33,13 @@ pub enum DedupError {
         source: walkdir::Error,
     },
 
+    #[error("failed to traverse `{path}`")]
+    Ignore {
+        path: PathBuf,
+        #[source]
+        source: ignore::Error,
+    },
+
     #[error("{message}")]
     InvalidArgument { message: String },
 
@@ -73,6 +80,7 @@ impl ScanWarning {
             | DedupError::Metadata { path, source }
             | DedupError::Delete { path, source } => (path.clone(), format!("{err}: {source}")),
             DedupError::WalkDir { path, source } => (path.clone(), format!("{err}: {source}")),
+            DedupError::Ignore { path, source } => (path.clone(), format!("{err}: {source}")),
             DedupError::IdentityChanged { path }
             | DedupError::Action { path, .. }
             | DedupError::PlanIo { path, .. } => (path.clone(), err.to_string()),

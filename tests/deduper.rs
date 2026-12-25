@@ -3,10 +3,10 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use deduper::{
-    Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DuplicateGroup, FileFilter,
-    FileIdentity, FileInfo, FileSize, KeepPolicy, KeepStrategy, NoopObserver, PathPattern, Phase,
-    PlanManifest, ScanConfig, ScanEvent, SkipReason, execute_deletion_plan, execute_plan,
-    plan_deletion, plan_deletion_with_strategy,
+    Action, DedupError, Deduper, DeletionGroup, DeletionPlan, DirMatchScope, DuplicateGroup,
+    FileFilter, FileIdentity, FileInfo, FileSize, KeepPolicy, KeepStrategy, NoopObserver,
+    PathPattern, Phase, PlanManifest, ScanConfig, ScanEvent, SkipReason, execute_deletion_plan,
+    execute_plan, parse_time_spec, plan_deletion, plan_deletion_with_strategy,
 };
 use tempfile::tempdir;
 
@@ -783,4 +783,122 @@ fn composable_tie_breakers_and_pattern_preferences_work_together() {
         &prefer_originals,
     );
     assert_eq!(plan.groups[0].keeper.path, orig_dir_file.path);
+}
+
+// ====================================================================
+// 5. Traversal & matching constraints
+// ====================================================================
+
+#[test]
+fn parse_time_spec_supports_iso_dates_and_relative_ages() {
+    let epoch_2025 = parse_time_spec("2025-01-01").unwrap();
+    assert_eq!(
+        epoch_2025.duration_since(SystemTime::UNIX_EPOCH).unwrap(),
+        Duration::from_secs(1_735_689_600)
+    );
+
+    let with_hms = parse_time_spec("2025-01-01T01:02:03Z").unwrap();
+    assert_eq!(
+        with_hms.duration_since(epoch_2025).unwrap(),
+        Duration::from_secs(3600 + 120 + 3)
+    );
+
+    let thirty_days_ago = parse_time_spec("30d").unwrap();
+    assert!(thirty_days_ago < SystemTime::now());
+
+    assert!(parse_time_spec("2025-02-30").is_err());
+    assert!(parse_time_spec("not_a_time").is_err());
+}
+
+#[test]
+fn same_name_restricts_duplicates_to_matching_filenames() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "a/report.txt", b"same content");
+    write_file(dir.path(), "b/report.txt", b"same content");
+    write_file(dir.path(), "c/renamed.txt", b"same content");
+
+    let cfg = ScanConfig::new(dir.path()).with_same_name(true);
+    let report = Deduper::new(cfg).scan().unwrap();
+
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].files.len(), 2);
+    assert!(
+        report.groups[0]
+            .files
+            .iter()
+            .all(|f| f.path.file_name().unwrap() == "report.txt")
+    );
+}
+
+#[test]
+fn same_dir_only_and_cross_dir_only_restrict_duplicate_groups() {
+    let dir = tempdir().unwrap();
+    // Group 1: strictly within dir `same/`
+    write_file(dir.path(), "same/x1.txt", b"same dir payload");
+    write_file(dir.path(), "same/x2.txt", b"same dir payload");
+    // Group 2: strictly across `dir1/` and `dir2/`
+    write_file(dir.path(), "dir1/y.txt", b"cross dir payload");
+    write_file(dir.path(), "dir2/y.txt", b"cross dir payload");
+
+    let same_only =
+        Deduper::new(ScanConfig::new(dir.path()).with_dir_scope(DirMatchScope::SameDirOnly))
+            .scan()
+            .unwrap();
+    assert_eq!(same_only.groups.len(), 1);
+    assert_eq!(
+        same_only.groups[0].files[0].size,
+        b"same dir payload".len() as u64
+    );
+
+    let cross_only =
+        Deduper::new(ScanConfig::new(dir.path()).with_dir_scope(DirMatchScope::CrossDirOnly))
+            .scan()
+            .unwrap();
+    assert_eq!(cross_only.groups.len(), 1);
+    assert_eq!(
+        cross_only.groups[0].files[0].size,
+        b"cross dir payload".len() as u64
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn report_hardlinks_lists_shared_inodes_without_counting_them_as_duplicates() {
+    let dir = tempdir().unwrap();
+    let orig = write_file(dir.path(), "orig.bin", b"hardlinked data");
+    let link = dir.path().join("link.bin");
+    std::fs::hard_link(&orig.path, &link).unwrap();
+
+    let cfg = ScanConfig::new(dir.path()).with_report_hardlinks(true);
+    let report = Deduper::new(cfg).scan().unwrap();
+
+    assert!(report.groups.is_empty());
+    assert_eq!(report.hardlinks.len(), 1);
+    assert_eq!(report.hardlinks[0].identity, orig.identity);
+    assert_eq!(report.hardlinks[0].paths.len(), 2);
+}
+
+#[test]
+fn invalid_depth_and_time_ranges_fail_validation() {
+    let dir = tempdir().unwrap();
+    let bad_depth = ScanConfig::new(dir.path()).with_filter(FileFilter {
+        min_depth: Some(5),
+        max_depth: Some(2),
+        ..FileFilter::default()
+    });
+    assert!(matches!(
+        Deduper::new(bad_depth).scan(),
+        Err(DedupError::InvalidArgument { .. })
+    ));
+
+    let now = SystemTime::now();
+    let bad_time = ScanConfig::new(dir.path()).with_filter(FileFilter {
+        modified_after: Some(now + Duration::from_secs(60)),
+        modified_before: Some(now - Duration::from_secs(60)),
+        ..FileFilter::default()
+    });
+    assert!(matches!(
+        Deduper::new(bad_time).scan(),
+        Err(DedupError::InvalidArgument { .. })
+    ));
 }
